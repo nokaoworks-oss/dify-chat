@@ -1,7 +1,9 @@
 """Entra ID でのログイン（OpenID Connect の認可コードフロー + PKCE）。"""
 
 import logging
+import re
 import time
+from html import escape
 
 import httpx
 from authlib.integrations.base_client import OAuthError
@@ -10,14 +12,25 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from joserfc.errors import JoseError
 
-from .config import Settings
+from .config import APP_ID, Settings
 
 SESSION_SECONDS = 8 * 60 * 60
 log = logging.getLogger("dify_chat")
 
 PAGE = """<!doctype html><html lang="ja"><meta charset="utf-8"><title>{title}</title>
-<link rel="stylesheet" href="/theme.css"><link rel="stylesheet" href="/static/style.css">
-<body class="message-page"><main><h1>{title}</h1><p>{text}</p><a class="button" href="/auth/login">ログイン</a></main></body></html>"""
+<link rel="stylesheet" href="/static/style.css">
+<body class="message-page"><main><h1>{title}</h1><p>{text}</p>{button}</main></body></html>"""
+
+
+def message_page(title: str, text: str, status: int = 200, app_id: str | None = None) -> HTMLResponse:
+    """app_id を渡すと、その業務の画面へ戻るログインボタンを付ける。"""
+    button = "" if app_id is None else f'<a class="button" href="/auth/login?next={escape(app_id)}">ログイン</a>'
+    return HTMLResponse(PAGE.format(title=title, text=text, button=button), status)
+
+
+def valid_app_id(value: str) -> str:
+    """ログイン後の移動先に使うため、業務名の形でなければ空にする。"""
+    return value if re.fullmatch(APP_ID, value) else ""
 
 
 def current_user(request: Request) -> dict | None:
@@ -62,41 +75,43 @@ def create_router(settings: Settings, authority: str, transport: httpx.AsyncBase
     )
 
     @router.get("/login")
-    async def login(request: Request):
+    async def login(request: Request, next: str = ""):
+        request.session["next"] = valid_app_id(next)
         try:
             return await oauth.entra.authorize_redirect(request, f"{settings.app_url}/auth/callback")
         except httpx.HTTPError as e:
             log.error("login: Entra ID に接続できません: %s", type(e).__name__)
-            return HTMLResponse(PAGE.format(title="ログインできません", text="Entra ID に接続できません。時間をおいて試してください。"), 502)
+            return message_page("ログインできません", "Entra ID に接続できません。時間をおいて試してください。", 502, request.session["next"])
 
     @router.get("/callback")
     async def callback(request: Request):
+        app_id = request.session.get("next", "")
         try:
             token = await oauth.entra.authorize_access_token(request)
             claims = token["userinfo"]  # 署名、発行元、宛先、期限、nonce は Authlib が検証済み
         except (OAuthError, JoseError, httpx.HTTPError, KeyError, ValueError) as e:
             log.warning("login: 失敗 %s %s", type(e).__name__, getattr(e, "error", ""))
             request.session.clear()
-            return HTMLResponse(PAGE.format(title="ログインできません", text="もう一度ログインしてください。"), 400)
+            return message_page("ログインできません", "もう一度ログインしてください。", 400, app_id)
         request.session.clear()
         reason = rejection(claims, settings.entra_tenant_id)
         if reason:
             log.warning("login: 拒否 oid=%s 理由=%s", claims.get("oid"), reason)
-            return HTMLResponse(PAGE.format(title="利用できません", text="このアカウントでは利用できません。"), 403)
+            return message_page("利用できません", "このアカウントでは利用できません。", 403, app_id)
         request.session["user"] = {
             "oid": claims["oid"],
             "name": claims.get("name", ""),
             "exp": int(time.time()) + SESSION_SECONDS,
         }
         log.info("login: 成功 oid=%s", claims["oid"])
-        return RedirectResponse("/", 303)
+        return RedirectResponse(f"/{app_id}/" if app_id else "/", 303)
 
     @router.post("/logout", status_code=204)
     async def logout(request: Request):
         request.session.clear()
 
     @router.get("/logged-out")
-    async def logged_out():
-        return HTMLResponse(PAGE.format(title="ログアウトしました", text="もう一度使うときはログインしてください。"))
+    async def logged_out(next: str = ""):
+        return message_page("ログアウトしました", "もう一度使うときはログインしてください。", app_id=valid_app_id(next))
 
     return router

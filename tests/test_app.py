@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 from joserfc.jwk import RSAKey
 
 from app import auth, documents
-from app.config import ConfigError, load_settings
+from app.catalog import Catalog
+from app.config import ConfigError, load_app, load_settings
 from app.main import create_app
 
 from .fakes import API_KEY, CLIENT_ID, DATASET_API_KEY, TASK_ID, TENANT, create_fakes
@@ -22,7 +23,6 @@ URL = "https://chat.test:8443"
 FAKE = "https://fake.test"
 SAMPLE = Path(__file__).parent.parent / "apps" / "sample"
 ENV = {
-    "APP_ID": "sample",
     "APP_URL": URL,
     "SESSION_SECRET": "s" * 32,
     "ENTRA_TENANT_ID": TENANT,
@@ -39,8 +39,22 @@ def fakes():
     return create_fakes(FAKE)
 
 
-def make_client(fakes, env=ENV, folder=SAMPLE):
-    app = create_app(load_settings(env, folder), authority=FAKE, transport=httpx.ASGITransport(app=fakes))
+def add_app(apps, name="sample"):
+    """ひな形から業務を作る。手元の .env には実物のキーが入りうるため、写さない。"""
+    return Path(shutil.copytree(SAMPLE, apps / name, ignore=shutil.ignore_patterns(".env")))
+
+
+@pytest.fixture(autouse=True)
+def apps(tmp_path, monkeypatch):
+    folder = tmp_path / "apps"
+    add_app(folder)
+    monkeypatch.setitem(globals(), "APPS", folder)
+    return folder
+
+
+def make_client(fakes, env=ENV):
+    transport = httpx.ASGITransport(app=fakes)
+    app = create_app(load_settings(env), Catalog(APPS, env, transport), authority=FAKE, transport=transport)
     return TestClient(app, base_url=env["APP_URL"], headers={"Origin": env["APP_URL"]}, follow_redirects=False)
 
 
@@ -51,7 +65,7 @@ def client(fakes):
 
 def login(client, fakes, **claims):
     fakes.state.claims.update(claims)
-    to_entra = client.get("/auth/login")
+    to_entra = client.get("/auth/login?next=sample")
     assert to_entra.status_code == 302
     with TestClient(fakes, base_url=FAKE, follow_redirects=False) as entra:
         back = entra.get(to_entra.headers["location"])
@@ -59,7 +73,7 @@ def login(client, fakes, **claims):
 
 
 def ask(client, query, conversation_id=None, files=()):
-    r = client.post("/api/chat", json={"query": query, "conversation_id": conversation_id, "files": list(files)})
+    r = client.post("/sample/api/chat", json={"query": query, "conversation_id": conversation_id, "files": list(files)})
     assert r.status_code == 200
     return [json.loads(p[6:]) for p in r.text.split("\n\n") if p]
 
@@ -67,26 +81,26 @@ def ask(client, query, conversation_id=None, files=()):
 # ---------- ログイン ----------
 
 def test_login_required(client):
-    assert client.get("/").headers["location"] == "/auth/login"
-    assert client.get("/api/config").status_code == 401
-    assert client.post("/api/chat", json={"query": "x"}).status_code == 401
-    assert client.post(f"/api/chat/{TASK_ID}/stop").status_code == 401
-    assert client.post("/api/files", content=b"x").status_code == 401
-    assert client.get("/api/conversations").status_code == 401
-    assert client.get(f"/api/conversations/{TASK_ID}/messages").status_code == 401
-    assert client.delete(f"/api/conversations/{TASK_ID}").status_code == 401
+    assert client.get("/sample/").headers["location"] == "/auth/login?next=sample"
+    assert client.get("/sample/api/config").status_code == 401
+    assert client.post("/sample/api/chat", json={"query": "x"}).status_code == 401
+    assert client.post(f"/sample/api/chat/{TASK_ID}/stop").status_code == 401
+    assert client.post("/sample/api/files", content=b"x").status_code == 401
+    assert client.get("/sample/api/conversations").status_code == 401
+    assert client.get(f"/sample/api/conversations/{TASK_ID}/messages").status_code == 401
+    assert client.delete(f"/sample/api/conversations/{TASK_ID}").status_code == 401
 
 
 def test_login_and_logout(client, fakes):
     r = login(client, fakes)
-    assert (r.status_code, r.headers["location"]) == (303, "/")
+    assert (r.status_code, r.headers["location"]) == (303, "/sample/")
     assert fakes.state.token_requests[0]["code_verifier"]
     cookie = r.headers["set-cookie"].lower()
     assert "secure" in cookie and "httponly" in cookie and "samesite=lax" in cookie
-    assert client.get("/").status_code == 200
-    assert client.get("/api/config").json()["user_name"] == "石川 太郎"
+    assert client.get("/sample/").status_code == 200
+    assert client.get("/sample/api/config").json()["user_name"] == "石川 太郎"
     assert client.post("/auth/logout").status_code == 204
-    assert client.get("/api/config").status_code == 401
+    assert client.get("/sample/api/config").status_code == 401
 
 
 @pytest.mark.parametrize("claims", [
@@ -97,7 +111,7 @@ def test_login_and_logout(client, fakes):
 ])
 def test_rejects_other_accounts(client, fakes, claims):
     assert login(client, fakes, **claims).status_code == 403
-    assert client.get("/api/config").status_code == 401
+    assert client.get("/sample/api/config").status_code == 401
 
 
 @pytest.mark.parametrize("claims", [
@@ -108,7 +122,7 @@ def test_rejects_other_accounts(client, fakes, claims):
 ])
 def test_rejects_invalid_token(client, fakes, claims):
     assert login(client, fakes, **claims).status_code == 400
-    assert client.get("/api/config").status_code == 401
+    assert client.get("/sample/api/config").status_code == 401
 
 
 def test_rejects_wrong_signature(client, fakes):
@@ -120,22 +134,22 @@ def test_session_ends_after_8_hours_even_if_used(client, fakes, monkeypatch):
     login(client, fakes)
     now = time.time()
     monkeypatch.setattr(auth.time, "time", lambda: now + 7 * 3600)
-    assert client.get("/api/config").status_code == 200
+    assert client.get("/sample/api/config").status_code == 200
     monkeypatch.setattr(auth.time, "time", lambda: now + 8 * 3600 + 5)
-    assert client.get("/api/config").status_code == 401
+    assert client.get("/sample/api/config").status_code == 401
 
 
 def test_other_origin_is_rejected(client, fakes):
     login(client, fakes)
     for origin in ("https://chat.test", "https://chat.test:9443", "null"):
-        assert client.post("/api/chat", json={"query": "x"}, headers={"Origin": origin}).status_code == 403
+        assert client.post("/sample/api/chat", json={"query": "x"}, headers={"Origin": origin}).status_code == 403
     assert fakes.state.requests == []
 
 
 def test_cache(client, fakes):
     login(client, fakes)
     assert client.get("/static/app.js").headers["cache-control"] == "no-cache"
-    assert client.get("/api/conversations").headers["cache-control"] == "no-store"
+    assert client.get("/sample/api/conversations").headers["cache-control"] == "no-store"
 
 
 # ---------- 質問と回答 ----------
@@ -152,7 +166,7 @@ def test_chat_continues_conversation(client, fakes):
 
 def test_user_comes_from_login(client, fakes):
     login(client, fakes)
-    client.post("/api/chat", json={"query": "x", "user": "user-b"})
+    client.post("/sample/api/chat", json={"query": "x", "user": "user-b"})
     assert fakes.state.requests[0]["user"] == "user-a"
 
 
@@ -180,14 +194,14 @@ def test_replace(client, fakes):
 
 def test_stop(client, fakes):
     login(client, fakes)
-    assert client.post(f"/api/chat/{TASK_ID}/stop").status_code == 204
+    assert client.post(f"/sample/api/chat/{TASK_ID}/stop").status_code == 204
     assert fakes.state.requests == [{"user": "user-a"}]
 
 
 @pytest.mark.parametrize("body", [{"query": " \n"}, {"query": ""}, {"query": "x", "conversation_id": "../x"}])
 def test_invalid_question(client, fakes, body):
     login(client, fakes)
-    assert client.post("/api/chat", json=body).status_code == 422
+    assert client.post("/sample/api/chat", json=body).status_code == 422
 
 
 def test_secrets_and_content_do_not_leak(client, fakes, caplog):
@@ -196,7 +210,7 @@ def test_secrets_and_content_do_not_leak(client, fakes, caplog):
     ask(client, "人に見せない質問")
     ask(client, "失敗する人に見せない質問")
     assert "oid=user-a" in caplog.text
-    pages = "".join(client.get(p).text for p in ("/", "/theme.css", "/api/config", "/static/app.js"))
+    pages = "".join(client.get(p).text for p in ("/sample/", "/sample/theme.css", "/sample/api/config", "/static/app.js"))
     for secret in (API_KEY, DATASET_API_KEY, "client-secret", "s" * 32):
         assert secret not in caplog.text and secret not in pages
     assert "人に見せない" not in caplog.text
@@ -205,7 +219,7 @@ def test_secrets_and_content_do_not_leak(client, fakes, caplog):
 # ---------- 会話一覧 ----------
 
 def names(client, query=""):
-    return [c["name"] for c in client.get(f"/api/conversations{query}").json()["conversations"]]
+    return [c["name"] for c in client.get(f"/sample/api/conversations{query}").json()["conversations"]]
 
 
 def test_history(client, fakes):
@@ -218,7 +232,7 @@ def test_history(client, fakes):
     # アプリを作り直しても（再起動しても）読める
     again = make_client(fakes)
     login(again, fakes)
-    page = again.get(f"/api/conversations/{first}/messages").json()
+    page = again.get(f"/sample/api/conversations/{first}/messages").json()
     assert [(m["query"], m["failed"]) for m in page["messages"]] == [("会話A", False), ("失敗", True)]
     assert "1回目" in page["messages"][0]["answer"] and not page["has_more"]
 
@@ -228,7 +242,7 @@ def test_messages_are_oldest_first_even_if_dify_returns_reverse(client, fakes):
     cid = ask(client, "1")[0]["conversation_id"]
     ask(client, "2", cid)
     fakes.state.conversations[cid]["messages"].reverse()
-    page = client.get(f"/api/conversations/{cid}/messages").json()
+    page = client.get(f"/sample/api/conversations/{cid}/messages").json()
     assert [m["query"] for m in page["messages"]] == ["1", "2"]
 
 
@@ -236,12 +250,12 @@ def test_history_pages(client, fakes, monkeypatch):
     monkeypatch.setattr("app.dify.PAGE_SIZE", 2)
     login(client, fakes)
     ids = [ask(client, f"会話{i}")[0]["conversation_id"] for i in range(3)]
-    assert client.get("/api/conversations").json()["has_more"] is True
+    assert client.get("/sample/api/conversations").json()["has_more"] is True
     assert names(client) == ["会話2", "会話1"]
     assert names(client, f"?last_id={ids[1]}") == ["会話0"]
     for i in range(2):
         ask(client, f"続き{i}", ids[0])
-    url = f"/api/conversations/{ids[0]}/messages"
+    url = f"/sample/api/conversations/{ids[0]}/messages"
     page = client.get(url).json()
     assert page["has_more"] and [m["query"] for m in page["messages"]] == ["続き0", "続き1"]
     page = client.get(f"{url}?first_id={page['messages'][0]['id']}").json()
@@ -251,12 +265,12 @@ def test_history_pages(client, fakes, monkeypatch):
 def test_delete(client, fakes):
     login(client, fakes)
     cid = ask(client, "消す会話")[0]["conversation_id"]
-    assert client.delete(f"/api/conversations/{cid}", headers={"Origin": "https://chat.test"}).status_code == 403
+    assert client.delete(f"/sample/api/conversations/{cid}", headers={"Origin": "https://chat.test"}).status_code == 403
     assert names(client) == ["消す会話"]
-    assert client.delete(f"/api/conversations/{cid}").status_code == 204
+    assert client.delete(f"/sample/api/conversations/{cid}").status_code == 204
     assert names(client) == []
-    assert client.get(f"/api/conversations/{cid}/messages").status_code == 404
-    assert client.delete(f"/api/conversations/{cid}").status_code == 404
+    assert client.get(f"/sample/api/conversations/{cid}/messages").status_code == 404
+    assert client.delete(f"/sample/api/conversations/{cid}").status_code == 404
 
 
 def test_history_is_separate_for_each_user(client, fakes):
@@ -265,16 +279,16 @@ def test_history_is_separate_for_each_user(client, fakes):
     other = make_client(fakes)
     login(other, fakes, oid="user-b")
     assert names(other) == [] and names(other, "?user=user-a") == []
-    assert other.get(f"/api/conversations/{cid}/messages").status_code == 404
-    assert other.get(f"/api/conversations/{cid}/messages?user=user-a").status_code == 404
-    assert other.request("DELETE", f"/api/conversations/{cid}", json={"user": "user-a"}).status_code == 404
+    assert other.get(f"/sample/api/conversations/{cid}/messages").status_code == 404
+    assert other.get(f"/sample/api/conversations/{cid}/messages?user=user-a").status_code == 404
+    assert other.request("DELETE", f"/sample/api/conversations/{cid}", json={"user": "user-a"}).status_code == 404
     assert names(client) == ["秘密"]
 
 
 def test_dify_error_in_history(fakes):
     client = make_client(fakes, {**ENV, "DIFY_APP_API_KEY": "wrong"})
     login(client, fakes)
-    assert client.get("/api/conversations").status_code == 502
+    assert client.get("/sample/api/conversations").status_code == 502
 
 
 # ---------- 引用元 ----------
@@ -282,7 +296,7 @@ def test_dify_error_in_history(fakes):
 def ask_with_sources(client, query="引用して"):
     """回答の引用元を、文書名 -> (引用元, 取得用の URL) で返す。"""
     events = ask(client, query)
-    base = f"/api/conversations/{events[0]['conversation_id']}/messages/{events[-1]['message_id']}/sources"
+    base = f"/sample/api/conversations/{events[0]['conversation_id']}/messages/{events[-1]['message_id']}/sources"
     return {c["name"]: (c, f"{base}/{c['id']}") for c in events[-1]["citations"]}
 
 
@@ -292,8 +306,8 @@ def test_citations(client, fakes):
     assert list(sources) == [*FILES, "外部の文書"]  # 重複は 1 つにまとめる
     assert sources["規程.pdf"][0]["excerpt"] == FILES["規程.pdf"][1] and sources["規程.pdf"][0]["openable"]
     assert not sources["外部の文書"][0]["openable"]
-    cid = client.get("/api/conversations").json()["conversations"][0]["id"]
-    history = client.get(f"/api/conversations/{cid}/messages").json()["messages"][0]["citations"]
+    cid = client.get("/sample/api/conversations").json()["conversations"][0]["id"]
+    history = client.get(f"/sample/api/conversations/{cid}/messages").json()["messages"][0]["citations"]
     assert history == [c for c, _ in sources.values()]
 
 
@@ -334,7 +348,7 @@ def test_source_is_limited_to_own_citations(client, fakes):
     login(client, fakes)
     _, url = ask_with_sources(client)["規程.pdf"]
     events = ask(client, "根拠なし")
-    message = f"/api/conversations/{events[0]['conversation_id']}/messages/{events[-1]['message_id']}"
+    message = f"/sample/api/conversations/{events[0]['conversation_id']}/messages/{events[-1]['message_id']}"
     segment = url.rsplit("/", 1)[1]
     other = make_client(fakes)
     assert other.get(url).status_code == other.get(url + "/file").status_code == 401
@@ -350,7 +364,7 @@ def test_source_in_older_message(client, fakes, monkeypatch):
     login(client, fakes)
     _, url = ask_with_sources(client)["規程.pdf"]
     for i in range(4):
-        ask(client, f"続き{i}", url.split("/")[3])
+        ask(client, f"続き{i}", url.split("/")[4])
     assert client.get(url).json()["kind"] == "pdf"
 
 
@@ -386,19 +400,19 @@ def test_long_table_and_unknown_page():
 # ---------- 添付 ----------
 
 def upload(client, name, data=b"data"):
-    return client.post("/api/files", content=data, headers={"X-File-Name": quote(name)})
+    return client.post("/sample/api/files", content=data, headers={"X-File-Name": quote(name)})
 
 
 def test_attachment_rules_come_from_dify(client, fakes):
     login(client, fakes)
-    rules = client.get("/api/config").json()["attachments"]
+    rules = client.get("/sample/api/config").json()["attachments"]
     assert rules["max_files"] == 3
     assert rules["extensions"]["pdf"] == {"type": "document", "max_mb": 1}
     assert rules["extensions"]["png"] == {"type": "image", "max_mb": 2}
     assert "mp3" not in rules["extensions"]
     config = fakes.state.parameters["file_upload"]
     config.update(allowed_file_types=["custom"], allowed_file_extensions=[".PPTX", "jpg"], number_limits=20)
-    assert client.get("/api/config").json()["attachments"] == {
+    assert client.get("/sample/api/config").json()["attachments"] == {
         "extensions": {"pptx": {"type": "custom", "max_mb": 1}, "jpg": {"type": "custom", "max_mb": 2}},
         "max_files": 10,
     }
@@ -408,7 +422,7 @@ def test_attachment_rules_come_from_dify(client, fakes):
 def test_attachments_disabled_in_dify(client, fakes, change):
     fakes.state.parameters["file_upload"].update(change)
     login(client, fakes)
-    assert client.get("/api/config").json()["attachments"] is None
+    assert client.get("/sample/api/config").json()["attachments"] is None
     assert upload(client, "a.pdf").status_code == 415
     assert ask(client, "質問")[-1]["type"] == "end"
 
@@ -424,7 +438,7 @@ def test_attach_and_ask(client, fakes):
         {"type": "document", "transfer_method": "local_file", "upload_file_id": first["id"]},
         {"type": "image", "transfer_method": "local_file", "upload_file_id": second["id"]},
     ]
-    page = client.get(f"/api/conversations/{events[0]['conversation_id']}/messages").json()
+    page = client.get(f"/sample/api/conversations/{events[0]['conversation_id']}/messages").json()
     assert page["messages"][0]["files"] == ["資料 (1).PDF", "写真.png"]
 
 
@@ -446,31 +460,28 @@ def test_rejects_files(client, fakes):
     assert upload(client, "a.pdf", b"").status_code == 400
     assert upload(client, "../dir\\\\a.pdf").status_code == 200
     assert list(fakes.state.uploads.values())[-1]["name"] == "a.pdf"
-    assert client.post("/api/chat", json={"query": "x", "files": [{"id": "../x", "type": "image"}]}).status_code == 422
+    assert client.post("/sample/api/chat", json={"query": "x", "files": [{"id": "../x", "type": "image"}]}).status_code == 422
 
 
 # ---------- 業務ごとのカスタム ----------
 
-def custom_folder(tmp_path, old="", new=""):
-    folder = tmp_path / "custom"
-    shutil.copytree(SAMPLE, folder)
-    path = folder / "branding.toml"
+def edit(path, old, new):
     text = path.read_text(encoding="utf-8")
     assert old in text
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
-    return folder
 
 
-def test_branding_is_applied(fakes, tmp_path):
-    folder = custom_folder(tmp_path, 'title = "AIチャット"', 'title = "契約 <相談>"')
-    path = folder / "branding.toml"
-    path.write_text(path.read_text(encoding="utf-8").replace("#1f5fa8", "#aa3300").replace("icon.svg", "logo.png"), encoding="utf-8")
-    (folder / "logo.png").write_bytes(b"png-data")
-    client = make_client(fakes, folder=folder)
+def test_branding_is_applied(fakes, apps):
+    path = apps / "sample" / "branding.toml"
+    edit(path, 'title = "AIチャット"', 'title = "契約 <相談>"')
+    edit(path, "#1f5fa8", "#aa3300")
+    edit(path, "icon.svg", "logo.png")
+    (apps / "sample" / "logo.png").write_bytes(b"png-data")
+    client = make_client(fakes)
     login(client, fakes)
-    assert "<title>契約 &lt;相談&gt;</title>" in client.get("/").text
-    assert "--primary: #aa3300;" in client.get("/theme.css").text
-    icon = client.get("/icon")
+    assert "<title>契約 &lt;相談&gt;</title>" in client.get("/sample/").text
+    assert "--primary: #aa3300;" in client.get("/sample/theme.css").text
+    icon = client.get("/sample/icon")
     assert (icon.content, icon.headers["content-type"]) == (b"png-data", "image/png")
 
 
@@ -480,22 +491,94 @@ def test_branding_is_applied(fakes, tmp_path):
     ('icon = "icon.svg"', 'icon = "none.png"'),
     ('icon = "icon.svg"', 'icon = ".env"'),
 ])
-def test_wrong_branding_stops_startup(tmp_path, old, new):
+def test_wrong_branding_is_rejected(apps, old, new):
+    edit(apps / "sample" / "branding.toml", old, new)
     with pytest.raises(ConfigError):
-        load_settings(ENV, custom_folder(tmp_path, old, new))
+        load_app(apps / "sample", ENV)
 
 
-@pytest.mark.parametrize("change", [{"DIFY_APP_API_KEY": ""}, {"APP_ID": "Bad_ID"}, {"SESSION_SECRET": "short"}, {"APP_URL": URL + "/"}])
+@pytest.mark.parametrize("change", [{"ENTRA_CLIENT_ID": ""}, {"SESSION_SECRET": "short"}, {"APP_URL": URL + "/"}])
 def test_wrong_env_stops_startup(change):
     with pytest.raises(ConfigError):
-        load_settings({**ENV, **change}, SAMPLE)
+        load_settings({**ENV, **change})
 
 
-def test_login_is_not_shared_between_apps(client, fakes):
+# ---------- 業務の追加と切り替え ----------
+
+def titles(client):
+    return [(a["id"], a["title"]) for a in client.get("/sample/api/config").json()["apps"]]
+
+
+def test_app_is_added_without_restart(client, fakes, apps):
     login(client, fakes)
-    other = make_client(fakes, {**ENV, "APP_ID": "other"})
-    (cookie,) = client.cookies.jar
-    assert cookie.name == "dify_chat_sample"
-    # 同じ SESSION_SECRET を使い回し、Cookie の名前を付け替えても通らない
-    other.cookies.set("dify_chat_other", cookie.value)
-    assert other.get("/api/config").status_code == 401
+    assert titles(client) == [("sample", "AIチャット")]
+    assert client.get("/keiyaku/").status_code == 404
+    edit(add_app(apps, "keiyaku") / "branding.toml", "AIチャット", "契約相談")
+    assert titles(client) == [("keiyaku", "契約相談"), ("sample", "AIチャット")]
+    # ログインは全業務で共通
+    assert "<title>契約相談</title>" in client.get("/keiyaku/").text
+    assert client.get("/").headers["location"] == "/keiyaku/"
+    shutil.rmtree(apps / "keiyaku")
+    assert client.get("/keiyaku/api/config").status_code == 404
+
+
+def test_each_app_uses_its_own_key(fakes, apps):
+    (add_app(apps, "other") / ".env").write_text('# メモ\nDIFY_APP_API_KEY="wrong"\nDIFY_BASE_URL=\n', encoding="utf-8-sig")
+    client = make_client(fakes)
+    login(client, fakes)
+    assert client.get("/sample/api/conversations").status_code == 200
+    assert client.get("/other/api/conversations").status_code == 502
+
+
+def test_wrong_app_does_not_stop_others(fakes, apps, caplog):
+    edit(add_app(apps, "broken") / "branding.toml", "#1f5fa8", "red")
+    for name in ("Bad_ID", "auth"):
+        add_app(apps, name)
+    client = make_client(fakes)
+    login(client, fakes)
+    assert titles(client) == [("sample", "AIチャット")]
+    assert "broken" in caplog.text and "colors.primary" in caplog.text
+    # 使用中の業務の設定を誤っても、直すまで前の設定で動く
+    path = apps / "sample" / "branding.toml"
+    edit(path, "#1f5fa8", "red")
+    assert "#1f5fa8" in client.get("/sample/theme.css").text
+    edit(path, '"red"', '"#00aa00"')
+    assert "#00aa00" in client.get("/sample/theme.css").text
+
+
+def test_unreadable_app_does_not_stop_others(fakes, apps, caplog, monkeypatch):
+    (add_app(apps, "file") / ".env").mkdir()  # ファイルとして読めない .env
+    closed = add_app(apps, "closed")
+    iterdir = Path.iterdir
+
+    def deny(path):
+        if path == closed:
+            raise PermissionError("権限がありません")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny)
+    client = make_client(fakes)
+    login(client, fakes)
+    assert ("sample", "AIチャット") in titles(client)
+    assert client.get("/file/").status_code == 404
+    assert "file を読み込めません" in caplog.text
+
+
+def test_app_key_is_required(fakes):
+    client = make_client(fakes, {**ENV, "DIFY_APP_API_KEY": ""})
+    assert client.get("/").status_code == 404
+    assert client.get("/healthz").status_code == 200
+
+
+@pytest.mark.parametrize("next_", ["//evil.test", "https://evil.test", "../x", ""])
+def test_login_returns_only_to_app(client, fakes, next_):
+    to_entra = client.get("/auth/login", params={"next": next_})
+    with TestClient(fakes, base_url=FAKE, follow_redirects=False) as entra:
+        back = entra.get(to_entra.headers["location"])
+    assert client.get(back.headers["location"]).headers["location"] == "/"
+    assert "evil" not in client.get("/auth/logged-out", params={"next": next_}).text
+
+
+def test_cookie_name_differs_by_port(client, fakes):
+    login(client, fakes)
+    assert [c.name for c in client.cookies.jar] == ["dify_chat_8443"]

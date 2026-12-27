@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 const log = $("log"), messages = $("messages"), welcome = $("welcome");
+const appId = location.pathname.split("/")[1]; // 開いている業務。API や画像は、この画面の URL からの相対で指定する
 const form = $("form"), query = $("query"), send = $("send"), status = $("status");
 
 let conversationId = null;
@@ -31,7 +32,7 @@ function renderHtml(element, html) {
 async function api(path, options = {}) {
   const response = await fetch(path, options);
   if (response.status === 401) {
-    location.href = "/auth/login";
+    location.href = `/auth/login?next=${appId}`;
     throw new Error("ログインが切れました。");
   }
   return response;
@@ -61,7 +62,7 @@ function add(parent, tag, className, text = "") {
 function addAnswer(parent) {
   const row = add(parent, "div", "answer");
   const icon = add(row, "img", "");
-  icon.src = "/icon";
+  icon.src = "icon";
   icon.alt = "";
   const column = add(row, "div", "");
   return { column, body: add(column, "div", "body waiting", "回答を作成しています…") };
@@ -127,7 +128,7 @@ async function upload(file) {
   files.push(entry);
   updateSend();
   try {
-    const response = await api("/api/files", {
+    const response = await api("api/files", {
       method: "POST",
       headers: { "X-File-Name": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" },
       body: file,
@@ -196,7 +197,7 @@ async function ask(text, attached) {
   };
 
   try {
-    const response = await api("/api/chat", {
+    const response = await api("api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -245,7 +246,7 @@ async function ask(text, attached) {
 }
 
 async function requestStop(run) {
-  const response = await api(`/api/chat/${run.taskId}/stop`, { method: "POST" }).catch(() => null);
+  const response = await api(`api/chat/${run.taskId}/stop`, { method: "POST" }).catch(() => null);
   if (!response?.ok) {
     run.stopping = false; // もう一度押せるようにする
     updateSend();
@@ -293,7 +294,7 @@ function addCitations(column, id, messageId, citations = []) {
     button.type = "button";
     add(button, "span", "name", `[${index + 1}] ${citation.name}`);
     add(button, "span", "excerpt", citation.excerpt);
-    button.addEventListener("click", () => openPanel(button, citation, `/api/conversations/${id}/messages/${messageId}/sources/${citation.id}`));
+    button.addEventListener("click", () => openPanel(button, citation, `api/conversations/${id}/messages/${messageId}/sources/${citation.id}`));
   });
 }
 
@@ -432,7 +433,7 @@ async function getJson(path) {
 
 async function loadConversations(lastId = "") {
   try {
-    const page = await getJson(`/api/conversations${lastId && `?last_id=${lastId}`}`);
+    const page = await getJson(`api/conversations${lastId && `?last_id=${lastId}`}`);
     // 先頭を取り直すときも、「もっと見る」で読み込んだ分は残す
     const ids = new Set(page.conversations.map((c) => c.id));
     const others = [...list.children].filter((item) => !ids.has(item.dataset.id));
@@ -460,7 +461,7 @@ function addMessage(parent, id, message) {
 async function loadMessages(id, firstId = "") {
   const current = view;
   try {
-    const page = await getJson(`/api/conversations/${id}/messages${firstId && `?first_id=${firstId}`}`);
+    const page = await getJson(`api/conversations/${id}/messages${firstId && `?first_id=${firstId}`}`);
     if (current !== view) return;
     const fragment = document.createDocumentFragment();
     page.messages.forEach((message) => addMessage(fragment, id, message));
@@ -485,7 +486,7 @@ async function openConversation(id) {
 
 async function deleteConversation(id, name) {
   if (!confirm(`「${name}」を削除しますか？\n元には戻せません。`)) return;
-  const response = await api(`/api/conversations/${id}`, { method: "DELETE" }).catch(() => null);
+  const response = await api(`api/conversations/${id}`, { method: "DELETE" }).catch(() => null);
   // 別の画面で削除済みなら 404 になる。どちらも一覧からは消えていてよい
   if (!response?.ok && response?.status !== 404) {
     alert("削除できませんでした。時間をおいて試してください。");
@@ -508,18 +509,49 @@ $("toggle-history").addEventListener("click", () => {
 more.addEventListener("click", () => loadConversations(list.lastElementChild.dataset.id));
 $("new-chat").addEventListener("click", newConversation);
 
+// ---------- 他の画面への切り替え ----------
+
+function setUpApps(apps) {
+  $("switch-app").hidden = apps.length < 2;
+  $("apps").replaceChildren(...apps.map(({ id, title }) => {
+    const item = document.createElement("li");
+    const link = add(item, "a", "");
+    link.href = `/${id}/`;
+    if (id === appId) link.setAttribute("aria-current", "page");
+    const icon = add(link, "img", "");
+    icon.src = `/${id}/icon`;
+    icon.alt = "";
+    add(link, "span", "", title);
+    return item;
+  }));
+}
+
+function toggleApps(open) {
+  $("apps").hidden = !open;
+  $("switch-app").setAttribute("aria-expanded", String(open));
+}
+
+$("switch-app").addEventListener("click", () => toggleApps($("apps").hidden));
+document.addEventListener("click", (event) => { if (!event.target.closest(".apps")) toggleApps(false); });
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || $("apps").hidden) return;
+  toggleApps(false);
+  $("switch-app").focus();
+});
+
 $("logout").addEventListener("click", async () => {
   await fetch("/auth/logout", { method: "POST" });
-  location.href = "/auth/logged-out";
+  location.href = `/auth/logged-out?next=${appId}`;
 });
 
 updateSend();
 loadConversations();
-api("/api/config").then((r) => r.json()).then((config) => {
+api("api/config").then((r) => r.json()).then((config) => {
   welcome.querySelector("p").textContent = config.welcome;
   query.placeholder = config.placeholder;
   $("notice").textContent = config.notice;
   $("user-name").textContent = config.user_name;
+  setUpApps(config.apps);
   setUpAttachments(config.attachments);
   updateSend();
   query.focus();

@@ -1,4 +1,4 @@
-/* 色は業務ごとの branding.toml から作られる /theme.css の変数を使う */
+/* 色は業務ごとの branding.toml から作られる theme.css の変数を使う */
 * { box-sizing: border-box; }
 body {
   margin: 0; height: 100dvh; display: flex;
@@ -12,6 +12,16 @@ button { cursor: pointer; }
 aside { width: 260px; flex: none; display: flex; flex-direction: column; gap: 16px; padding: 16px; background: var(--sidebar); }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; overflow-wrap: anywhere; }
 .brand img { width: 32px; height: 32px; object-fit: contain; flex: none; }
+.apps { position: relative; }
+.apps:has(#switch-app[hidden]) { display: none; }
+#switch-app { width: 100%; padding: 4px 12px; text-align: left; border: 1px solid; border-radius: 8px; background: none; }
+#switch-app::after { content: "▾"; float: right; }
+#apps { position: absolute; z-index: 1; top: calc(100% + 4px); left: 0; width: 100%; min-width: 220px; max-height: 60dvh; overflow-y: auto; margin: 0; padding: 4px; list-style: none; border: 1px solid; border-radius: 8px; background: var(--background); }
+#apps[hidden] { display: none; }
+#apps a { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+#apps a:hover, #apps a[aria-current] { background: var(--user-message); }
+#apps a[aria-current] { font-weight: 700; }
+#apps img { width: 24px; height: 24px; object-fit: contain; flex: none; }
 #new-chat { padding: 8px 12px; text-align: left; border: 1px solid var(--primary); border-radius: 8px; background: var(--background); }
 .account { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; }
 .account button { border: 0; background: none; padding: 4px; text-decoration: underline; white-space: nowrap; }
@@ -94,6 +104,8 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 #send:disabled { opacity: .5; cursor: default; }
 #notice { min-height: 1em; margin: 8px 0 0; text-align: center; font-size: 13px; }
 
+/* ログアウト後など、どの業務の画面でもないページの色 */
+.message-page { --primary: #1f5fa8; --on-primary: #ffffff; --background: #ffffff; --text: #1d2530; }
 .message-page { align-items: center; justify-content: center; text-align: center; }
 .message-page main { flex: none; padding: 16px; }
 .button { display: inline-block; text-decoration: none; }

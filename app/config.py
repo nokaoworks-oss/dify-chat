@@ -1,6 +1,6 @@
-"""設定の読み込み。環境の値は環境変数（.env）、見た目は branding.toml から読む。
+"""設定の読み込み。共通の値は環境変数（.env）、業務ごとの値は apps/<業務名>/ の .env と branding.toml から読む。
 
-業務ごとの値はコードに書かない。足りない値や誤った値があれば、起動時に止める。
+業務ごとの値はコードに書かない。
 """
 
 import re
@@ -10,16 +10,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ENV_NAMES = [
-    "APP_ID",
     "APP_URL",
     "SESSION_SECRET",
     "ENTRA_TENANT_ID",
     "ENTRA_CLIENT_ID",
     "ENTRA_CLIENT_SECRET",
-    "DIFY_BASE_URL",
-    "DIFY_APP_API_KEY",
 ]
-OPTIONAL_ENV_NAMES = ["DIFY_DATASET_API_KEY"]  # 空なら、引用元は抜粋だけを表示する
+DIFY_ENV_NAMES = ["DIFY_BASE_URL", "DIFY_APP_API_KEY", "DIFY_DATASET_API_KEY"]  # 最後のものが空なら、引用元は抜粋だけを表示する
+APP_ID = r"[a-z0-9][a-z0-9-]*"  # 業務名。URL に使う
+RESERVED_IDS = ["auth", "static", "healthz"]  # 共通の URL と重なる名前
 TEXT_KEYS = ["title", "welcome", "placeholder", "notice"]
 COLOR_KEYS = ["primary", "on_primary", "background", "sidebar", "text", "user_message"]
 ICON_TYPES = {".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
@@ -46,17 +45,20 @@ class Branding:
 
 
 @dataclass(frozen=True)
+class AppSettings:
+    dify_base_url: str
+    dify_app_api_key: str
+    dify_dataset_api_key: str
+    branding: Branding
+
+
+@dataclass(frozen=True)
 class Settings:
-    app_id: str
     app_url: str
     session_secret: str
     entra_tenant_id: str
     entra_client_id: str
     entra_client_secret: str
-    dify_base_url: str
-    dify_app_api_key: str
-    dify_dataset_api_key: str
-    branding: Branding
 
 
 def load_branding(folder: Path) -> Branding:
@@ -82,17 +84,39 @@ def load_branding(folder: Path) -> Branding:
     return Branding(texts=texts, colors=colors, icon=icon)
 
 
-def load_settings(env: dict[str, str], folder: Path) -> Settings:
-    values = {name.lower(): env.get(name, "").strip() for name in ENV_NAMES + OPTIONAL_ENV_NAMES}
+def read_env(path: Path) -> dict[str, str]:
+    """「名前=値」を 1 行ずつ書いたファイルを読む。# で始まる行は無視する。"""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as e:
+        raise ConfigError(f"{path} を読めません: {e}") from e
+    pairs = [line.partition("=") for line in lines if "=" in line and not line.lstrip().startswith("#")]
+    return {name.strip(): value.strip().strip("\"'") for name, _, value in pairs}
+
+
+def load_app(folder: Path, shared_env: dict[str, str]) -> AppSettings:
+    """業務の設定。Dify の値は業務の .env を優先し、空なら共通の .env の値を使う。"""
+    if not re.fullmatch(APP_ID, folder.name) or folder.name in RESERVED_IDS:
+        raise ConfigError(f"フォルダー名は半角の小文字、数字、ハイフンにしてください（{'、'.join(RESERVED_IDS)} は使えません）")
+    env = read_env(folder / ".env")
+    values = {name.lower(): env.get(name) or shared_env.get(name, "").strip() for name in DIFY_ENV_NAMES}
+    missing = [name for name in DIFY_ENV_NAMES if not values[name.lower()] and name != "DIFY_DATASET_API_KEY"]
+    if missing:
+        raise ConfigError("設定がありません: " + ", ".join(missing))
+    values["dify_base_url"] = values["dify_base_url"].rstrip("/")
+    return AppSettings(**values, branding=load_branding(folder))
+
+
+def load_settings(env: dict[str, str]) -> Settings:
+    values = {name.lower(): env.get(name, "").strip() for name in ENV_NAMES}
     missing = [name for name in ENV_NAMES if not values[name.lower()]]
     if missing:
         raise ConfigError("設定がありません: " + ", ".join(missing))
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", values["app_id"]):
-        raise ConfigError("APP_ID は半角の小文字、数字、ハイフンで指定してください")
     if len(values["session_secret"]) < 32:
         raise ConfigError("SESSION_SECRET は 32 文字以上にしてください")
     url = urlsplit(values["app_url"])
     if not url.netloc or url.path or url.query:
         raise ConfigError("APP_URL は https://ホスト名:ポート の形で指定してください（末尾の / は不要）")
-    values["dify_base_url"] = values["dify_base_url"].rstrip("/")
-    return Settings(**values, branding=load_branding(folder))
+    return Settings(**values)
