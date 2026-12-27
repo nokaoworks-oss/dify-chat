@@ -14,7 +14,8 @@ sidebar = "#f1f4f8"                           # 左側の背景
 text = "#1d2530"                              # 文字
 user_message = "#e3edf8"                      # 質問の吹き出し
 
-[limits]                                      # Dify で制御できない制限（1 以上の整数）
+[limits]                                      # Dify で業務ごとに制御できない制限（整数）
 query_chars = 10000                           # 質問の文字数の上限
 running_per_user = 2                          # 1 人が同時に回答を作成できる数
 preview_mb = 10                               # 右パネルに出す docx / xlsx の、展開で増える大きさ（MB）。超えたらダウンロードだけにする
+history_days = 0                              # 最後に使ってからこの日数を過ぎた会話を、元に戻せない形で消す。0 なら Dify の保存期間に従う

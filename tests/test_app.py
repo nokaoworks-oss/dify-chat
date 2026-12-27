@@ -19,6 +19,7 @@ from joserfc.jwk import RSAKey
 from app import auth, documents
 from app.catalog import Catalog
 from app.config import ConfigError, load_app, load_settings
+from app.dify import DifyError
 from app.main import create_app
 
 from .fakes import API_KEY, CLIENT_ID, DATASET_API_KEY, TASK_ID, TENANT, create_fakes
@@ -393,6 +394,34 @@ def test_history_pages(client, fakes, monkeypatch):
     assert not page["has_more"] and [m["query"] for m in page["messages"]] == ["会話0"]
 
 
+@pytest.mark.parametrize("days,left", [(0, ["新しい", "境目", "古い"]), (10, ["新しい", "境目"])])
+def test_history_days(client, fakes, apps, days, left):
+    edit(apps / "sample" / "branding.toml", "history_days = 0", f"history_days = {days}")
+    login(client, fakes)
+    ids = {name: ask(client, name)[0]["conversation_id"] for name in ("古い", "境目", "新しい")}
+    other = make_client(fakes)
+    login(other, fakes, oid="user-b")
+    others = ask(other, "他人の古い会話")[0]["conversation_id"]
+    login(client, fakes, oid="user-a")
+    day = 24 * 60 * 60
+    for cid, age in ((ids["古い"], 10 * day + 60), (others, 99 * day), (ids["境目"], 10 * day - 60)):
+        fakes.state.conversations[cid]["updated_at"] -= age
+    assert names(client) == left
+    assert others in fakes.state.conversations
+
+
+def test_history_is_shown_even_if_expired_ones_cannot_be_deleted(client, fakes, apps, monkeypatch):
+    edit(apps / "sample" / "branding.toml", "history_days = 0", "history_days = 10")
+    login(client, fakes)
+    ask(client, "質問")
+
+    async def fail(*_):
+        raise DifyError()
+
+    monkeypatch.setattr("app.dify.Dify.delete_expired", fail)
+    assert names(client) == ["質問"]
+
+
 def test_delete(client, fakes):
     login(client, fakes)
     cid = ask(client, "消す会話")[0]["conversation_id"]
@@ -623,6 +652,7 @@ def test_branding_is_applied(fakes, apps):
     ('icon = "icon.svg"', 'icon = ".env"'),
     ("[colors]", "colors = 1\n[other]"),
     ("running_per_user = 2", "running_per_user = 0"),
+    ("history_days = 0", "history_days = -1"),
     ("query_chars = 10000", 'query_chars = "10000"'),
 ])
 def test_wrong_branding_is_rejected(apps, old, new):

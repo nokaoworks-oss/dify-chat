@@ -56,7 +56,7 @@ flowchart LR
 | 業務の切り替え | 左上の「チャットを切り替え」から他の業務の画面へ移る。業務が 1 つだけなら出さない。回答中に移っても Dify 側で回答は作られ、戻って会話を開くと表示される | （なし） |
 | 会話一覧 | 開いている業務での自分の会話を最近使った順に 50 件ずつ表示し、「もっと見る」で続きを読み込む。題名は Dify の自動生成 | `GET /conversations` |
 | 会話の切り替え | 回答中に別の会話へ移ると、その回答は停止する | `POST /chat-messages/{task_id}/stop` |
-| 会話の保存期間 | Dify の設定により、最初の質問から約 10 日で会話ごと消える | （なし） |
+| 会話の保存期間 | 全体の期限は Dify の設定で選ぶ（最初の質問から数え、実行記録も消える）。業務ごとに短くするときは `history_days` で選ぶ（最後に使った日から数え、会話だけ消える。本人が画面を開いたときに消す） | `GET /conversations`、`DELETE /conversations/{id}` |
 | 会話を開く | 過去の質問、回答、引用元、添付ファイル名を表示し、続きを質問できる | `GET /messages` |
 | 会話の削除 | 確認のうえ削除する。元には戻せない | `DELETE /conversations/{id}` |
 | 引用元 | 回答の下に文書名と抜粋を表示する | `message_end` の `retriever_resources` |
@@ -91,7 +91,7 @@ PDF のページの探し方と文字コードの変換は、`openwebui-dify-bri
 | `icon` | アイコン画像（左上、回答の横、ブラウザのタブ） |
 | `welcome` / `placeholder` / `notice` | 開始時の文、入力欄の文、注意書き |
 | `[colors]` | 強調色、強調色の上の文字、背景、左側、文字、質問の吹き出し |
-| `[limits]` | `query_chars`: 質問の文字数。`running_per_user`: 1 人が同時に回答を作成できる数。`preview_mb`: 右パネルで変換する docx / xlsx の、展開で増える大きさ（MB） |
+| `[limits]` | `query_chars`: 質問の文字数。`running_per_user`: 1 人が同時に回答を作成できる数。`preview_mb`: 右パネルで変換する docx / xlsx の、展開で増える大きさ（MB）。`history_days`: 会話の保存日数（0 なら Dify の設定に従う） |
 
 ## 4. ログインとアクセス制限
 

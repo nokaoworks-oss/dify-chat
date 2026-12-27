@@ -21,7 +21,7 @@ APP_ID = r"[a-z0-9][a-z0-9-]*"  # 業務名。URL に使う
 RESERVED_IDS = ["auth", "static", "healthz"]  # 共通の URL と重なる名前
 TEXT_KEYS = ["title", "welcome", "placeholder", "notice"]
 COLOR_KEYS = ["primary", "on_primary", "background", "sidebar", "text", "user_message"]
-LIMIT_KEYS = ["query_chars", "running_per_user", "preview_mb"]
+LIMIT_KEYS = {"query_chars": 1, "running_per_user": 1, "preview_mb": 1, "history_days": 0}  # 名前 -> 最小値
 ICON_TYPES = {".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
 
@@ -80,7 +80,7 @@ def load_branding(folder: Path) -> Branding:
         for k, v in colors.items()
         if not isinstance(v, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", v)
     ]
-    errors += [f"limits.{k} を 1 以上の整数で指定してください" for k, v in limits.items() if type(v) is not int or v < 1]
+    errors += [f"limits.{k} を {LIMIT_KEYS[k]} 以上の整数で指定してください" for k, v in limits.items() if type(v) is not int or v < LIMIT_KEYS[k]]
     icon = folder / Path(str(data.get("icon", ""))).name
     if icon.suffix.lower() not in ICON_TYPES or not icon.is_file():
         errors.append(f"icon の画像がありません（使える形式: {' '.join(ICON_TYPES)}）")

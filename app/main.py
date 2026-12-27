@@ -210,6 +210,13 @@ def create_app(settings: Settings, catalog: Catalog, authority: str = ENTRA_AUTH
 
     @router.get("/api/conversations")
     async def conversations(last_id: UUID | None = None, user: dict = Depends(auth.require_user), chat: Chat = Depends(use_chat)):
+        days = chat.branding.limits["history_days"]
+        if days and not last_id:
+            try:
+                if count := await chat.dify.delete_expired(user["oid"], days):
+                    log.info("expired: oid=%s count=%s", user["oid"], count)
+            except DifyError:
+                pass  # 消せなくても一覧は表示し、次に開いたときにまた試す
         return await chat.dify.conversations(user["oid"], str(last_id or ""))
 
     @router.get("/api/conversations/{conversation_id}/messages")

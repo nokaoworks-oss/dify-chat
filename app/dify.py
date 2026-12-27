@@ -3,6 +3,7 @@
 import json
 import logging
 import mimetypes
+import time
 from collections.abc import AsyncIterator
 
 import httpx
@@ -152,6 +153,14 @@ class Dify:
 
     async def delete_conversation(self, user: str, conversation_id: str) -> None:
         await self._call("DELETE", f"/conversations/{conversation_id}", json={"user": user})
+
+    async def delete_expired(self, user: str, days: float) -> int:
+        """最後に使ってから days 日を過ぎた本人の会話を、古いものから 1 ページ分まで消し、消した数を返す。"""
+        page = await self._call("GET", "/conversations", params={"user": user, "sort_by": "updated_at", "limit": PAGE_SIZE})
+        expired = [c["id"] for c in page["data"] if c["updated_at"] < time.time() - days * 24 * 60 * 60]
+        for conversation_id in expired:
+            await self.delete_conversation(user, conversation_id)
+        return len(expired)
 
     async def attachments(self) -> dict | None:
         """添付の条件。extensions は 拡張子 -> {type, max_mb}。Dify で添付が無効なら None。"""

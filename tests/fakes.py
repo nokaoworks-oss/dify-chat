@@ -113,8 +113,9 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
             return JSONResponse({"code": "not_found"}, 404)
         if not cid:
             cid = f"33333333-3333-3333-3333-{len(app.state.conversations):012d}"
-            app.state.conversations[cid] = {"user": body["user"], "count": 0, "name": body["query"], "messages": []}
+            app.state.conversations[cid] = {"user": body["user"], "count": 0, "name": body["query"], "messages": [], "updated_at": 0}
         conv = app.state.conversations[cid]
+        conv["updated_at"] = time.time()
         conv["count"] += 1
         record = {
             "id": f"44444444-4444-4444-{int(cid[-4:]):04d}-{conv['count']:012d}",
@@ -197,12 +198,13 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
         return conv if conv and conv["user"] == user else None
 
     @app.get("/v1/conversations")
-    async def conversations(request: Request, user: str, last_id: str = "", limit: int = 20):
+    async def conversations(request: Request, user: str, last_id: str = "", limit: int = 20, sort_by: str = "-updated_at"):
         if not authorized(request):
             return JSONResponse({"code": "unauthorized"}, 401)
-        ids = [cid for cid in reversed(app.state.conversations) if own(cid, user)]
+        ids = [cid for cid in app.state.conversations if own(cid, user)]
+        ids = ids if sort_by == "updated_at" else ids[::-1]
         rest = ids[ids.index(last_id) + 1 :] if last_id else ids
-        data = [{"id": cid, "name": app.state.conversations[cid]["name"]} for cid in rest[:limit]]
+        data = [{"id": cid, "name": app.state.conversations[cid]["name"], "updated_at": int(app.state.conversations[cid]["updated_at"])} for cid in rest[:limit]]
         return {"limit": limit, "has_more": len(rest) > limit, "data": data}
 
     @app.get("/v1/messages")
