@@ -1,0 +1,15 @@
+# 業務ごとの見た目。変更後はアプリを再起動すると反映される
+
+title = "AIチャット"                          # 画面のタイトル（ブラウザのタブにも出る）
+icon = "icon.svg"                             # このフォルダーに置いた画像（svg / png / jpg / webp）
+welcome = "質問を入力してください"            # 会話を始める前に中央に出す文
+placeholder = "質問を入力"                    # 入力欄に薄く出す文
+notice = "AIの回答は誤ることがあります。重要な内容は必ず確認してください。"  # 入力欄の下の注意書き（不要なら ""）
+
+[colors]                                      # すべて #RRGGBB
+primary = "#1f5fa8"                           # 送信ボタン、枠の強調
+on_primary = "#ffffff"                        # 送信ボタンの文字
+background = "#ffffff"                        # 画面の背景
+sidebar = "#f1f4f8"                           # 左側の背景
+text = "#1d2530"                              # 文字
+user_message = "#e3edf8"                      # 質問の吹き出し
