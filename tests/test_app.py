@@ -4,6 +4,8 @@ import shutil
 import time
 from pathlib import Path
 
+from urllib.parse import quote
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -56,8 +58,8 @@ def login(client, fakes, **claims):
     return client.get(back.headers["location"])
 
 
-def ask(client, query, conversation_id=None):
-    r = client.post("/api/chat", json={"query": query, "conversation_id": conversation_id})
+def ask(client, query, conversation_id=None, files=()):
+    r = client.post("/api/chat", json={"query": query, "conversation_id": conversation_id, "files": list(files)})
     assert r.status_code == 200
     return [json.loads(p[6:]) for p in r.text.split("\n\n") if p]
 
@@ -69,6 +71,7 @@ def test_login_required(client):
     assert client.get("/api/config").status_code == 401
     assert client.post("/api/chat", json={"query": "x"}).status_code == 401
     assert client.post(f"/api/chat/{TASK_ID}/stop").status_code == 401
+    assert client.post("/api/files", content=b"x").status_code == 401
     assert client.get("/api/conversations").status_code == 401
     assert client.get(f"/api/conversations/{TASK_ID}/messages").status_code == 401
     assert client.delete(f"/api/conversations/{TASK_ID}").status_code == 401
@@ -378,6 +381,72 @@ def test_long_table_and_unknown_page():
     assert documents.preview("a.pdf", data, "どこにも無い文章") == {"kind": "pdf", "page": None}
     assert documents.find_page(data, "XXXXXX Travel expenses YYYYYY") == 2  # 一部だけ一致
     assert documents.preview("a.pdf", b"%PDF-broken", "x") == {"kind": "pdf", "page": None}
+
+
+# ---------- 添付 ----------
+
+def upload(client, name, data=b"data"):
+    return client.post("/api/files", content=data, headers={"X-File-Name": quote(name)})
+
+
+def test_attachment_rules_come_from_dify(client, fakes):
+    login(client, fakes)
+    rules = client.get("/api/config").json()["attachments"]
+    assert rules["max_files"] == 3
+    assert rules["extensions"]["pdf"] == {"type": "document", "max_mb": 1}
+    assert rules["extensions"]["png"] == {"type": "image", "max_mb": 2}
+    assert "mp3" not in rules["extensions"]
+    config = fakes.state.parameters["file_upload"]
+    config.update(allowed_file_types=["custom"], allowed_file_extensions=[".PPTX", "jpg"], number_limits=20)
+    assert client.get("/api/config").json()["attachments"] == {
+        "extensions": {"pptx": {"type": "custom", "max_mb": 1}, "jpg": {"type": "custom", "max_mb": 2}},
+        "max_files": 10,
+    }
+
+
+@pytest.mark.parametrize("change", [{"enabled": False}, {"allowed_file_upload_methods": ["remote_url"]}])
+def test_attachments_disabled_in_dify(client, fakes, change):
+    fakes.state.parameters["file_upload"].update(change)
+    login(client, fakes)
+    assert client.get("/api/config").json()["attachments"] is None
+    assert upload(client, "a.pdf").status_code == 415
+    assert ask(client, "質問")[-1]["type"] == "end"
+
+
+def test_attach_and_ask(client, fakes):
+    login(client, fakes)
+    first = upload(client, "資料 (1).PDF", b"%PDF-1").json()
+    second = upload(client, "写真.png", b"png").json()
+    saved = fakes.state.uploads[first["id"]]
+    assert saved == {"user": "user-a", "name": "資料 (1).PDF", "data": b"%PDF-1", "mime": "application/pdf"}
+    events = ask(client, "添付について", files=[first, second])
+    assert fakes.state.requests[-1]["files"] == [
+        {"type": "document", "transfer_method": "local_file", "upload_file_id": first["id"]},
+        {"type": "image", "transfer_method": "local_file", "upload_file_id": second["id"]},
+    ]
+    page = client.get(f"/api/conversations/{events[0]['conversation_id']}/messages").json()
+    assert page["messages"][0]["files"] == ["資料 (1).PDF", "写真.png"]
+
+
+def test_failure_with_files_mentions_them(client, fakes):
+    login(client, fakes)
+    file = upload(client, "a.pdf").json()
+    assert "添付ファイル" in ask(client, "失敗", files=[file])[-1]["message"]
+    assert "添付ファイル" not in ask(client, "失敗")[-1]["message"]
+
+
+def test_rejects_files(client, fakes):
+    login(client, fakes)
+    mb = 1024 * 1024
+    assert upload(client, "a.pdf", b"x" * mb).status_code == 200
+    large = upload(client, "a.pdf", b"x" * (mb + 1))
+    assert large.status_code == 413 and "1MB" in large.json()["detail"]
+    for name in ("a.exe", "pdf", "", "拒否.pdf"):
+        assert upload(client, name).status_code == 415
+    assert upload(client, "a.pdf", b"").status_code == 400
+    assert upload(client, "../dir\\\\a.pdf").status_code == 200
+    assert list(fakes.state.uploads.values())[-1]["name"] == "a.pdf"
+    assert client.post("/api/chat", json={"query": "x", "files": [{"id": "../x", "type": "image"}]}).status_code == 422
 
 
 # ---------- 業務ごとのカスタム ----------

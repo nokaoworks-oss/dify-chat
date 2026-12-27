@@ -3,6 +3,8 @@
 import asyncio
 import json
 import time
+from email import message_from_bytes
+from email.policy import HTTP
 from urllib.parse import parse_qs, urlencode
 
 from fastapi import FastAPI, Request
@@ -49,6 +51,20 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
     app.state.no_file = set()  # 元ファイルが無い文書の ID
     app.state.files_url = ""  # Dify の FILES_URL。空ならホスト名の無い URL を返す
     app.state.file_headers = []
+    app.state.uploads = {}  # upload_file_id -> {"user", "name", "data", "mime"}
+    app.state.parameters = {
+        "file_upload": {
+            "enabled": True,
+            "allowed_file_types": ["document", "image"],
+            "allowed_file_extensions": [],
+            "allowed_file_upload_methods": ["local_file"],
+            "number_limits": 3,
+        },
+        "system_parameters": {
+            "file_size_limit": 1, "image_file_size_limit": 2, "audio_file_size_limit": 50,
+            "video_file_size_limit": 100, "workflow_file_upload_limit": 10,
+        },
+    }
     pending = {}
     issuer = f"{base}/{TENANT}/v2.0"
 
@@ -104,6 +120,9 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
             "answer": "",
             "status": "normal",
             "retriever_resources": [],
+            "message_files": [
+                {"filename": app.state.uploads[f["upload_file_id"]]["name"], "belongs_to": "user"} for f in body["files"]
+            ],
             "created_at": 1700000000 + len(app.state.requests),
         }
         conv["messages"].append(record)
@@ -149,6 +168,27 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
         app.state.stopped.add(task_id)
         app.state.requests.append(await request.json())
         return {"result": "success"}
+
+    @app.get("/v1/parameters")
+    async def parameters(request: Request):
+        return app.state.parameters if authorized(request) else JSONResponse({"code": "unauthorized"}, 401)
+
+    @app.post("/v1/files/upload")
+    async def upload(request: Request):
+        # ライブラリを増やさずに multipart を読む
+        header = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+        parts = {p.get_param("name", header="content-disposition"): p for p in message_from_bytes(header + await request.body(), policy=HTTP).iter_parts()}
+        name = parts["file"].get_filename()
+        if "拒否" in name:
+            return JSONResponse({"code": "unsupported_file_type"}, 415)
+        file_id = f"88888888-8888-8888-8888-{len(app.state.uploads):012d}"
+        app.state.uploads[file_id] = {
+            "user": parts["user"].get_payload(decode=True).decode(),
+            "name": name,
+            "data": parts["file"].get_payload(decode=True),
+            "mime": parts["file"].get_content_type(),
+        }
+        return JSONResponse({"id": file_id}, 201)
 
     def own(cid: str, user: str) -> dict | None:
         conv = app.state.conversations.get(cid)

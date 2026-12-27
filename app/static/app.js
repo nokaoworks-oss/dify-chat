@@ -4,6 +4,8 @@ const form = $("form"), query = $("query"), send = $("send"), status = $("status
 
 let conversationId = null;
 let running = null; // 回答中の { controller, taskId, stopping }
+let attachments = null; // 添付の条件 { extensions: { 拡張子: { type, max_mb } }, max_files }。使えなければ null
+let files = []; // 送る前の添付 { name, item, id, type }。id はアップロードが終わると入る
 let view = 0; // 会話を切り替えるたびに増やし、前の会話の読み込み結果が遅れて届いても表示しない
 
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
@@ -70,7 +72,8 @@ const scrollToBottom = () => { log.scrollTop = log.scrollHeight; };
 
 function updateSend() {
   send.textContent = running ? "停止" : "送信";
-  send.disabled = running ? running.stopping : !query.value.trim();
+  send.disabled = running ? running.stopping : !query.value.trim() || files.some((file) => !file.id);
+  $("attach").disabled = files.length >= attachments?.max_files;
 }
 
 function resizeQuery() {
@@ -78,12 +81,101 @@ function resizeQuery() {
   query.style.height = `${query.scrollHeight}px`;
 }
 
-async function ask(text) {
+// ---------- 添付 ----------
+
+function setUpAttachments(rules) {
+  attachments = rules;
+  $("attach").hidden = !rules;
+  if (!rules) return;
+  $("file-input").accept = Object.keys(rules.extensions).map((extension) => `.${extension}`).join(",");
+  $("attach").title = `最大${rules.max_files}個`;
+}
+
+function fileProblem(file) {
+  const rule = attachments.extensions[file.name.split(".").pop().toLowerCase()];
+  if (!rule || !file.name.includes(".")) return "この形式のファイルは添付できません";
+  if (file.size > rule.max_mb * 1024 * 1024) return `${rule.max_mb}MBを超えるファイルは添付できません`;
+  if (!file.size) return "空のファイルは添付できません";
+  if (files.length >= attachments.max_files) return `添付できるのは${attachments.max_files}個までです`;
+  return "";
+}
+
+function showFileErrors(errors) {
+  $("file-error").textContent = errors.join("\n");
+  $("file-error").hidden = !errors.length;
+}
+
+function removeFile(entry) {
+  files = files.filter((file) => file !== entry);
+  entry.item.remove();
+  updateSend();
+}
+
+function clearFiles() {
+  files.forEach((file) => file.item.remove());
+  files = [];
+  showFileErrors([]);
+}
+
+async function upload(file) {
+  const item = add($("files"), "li", "uploading", file.name);
+  const entry = { name: file.name, item, id: null, type: null };
+  const remove = add(item, "button", "", "×");
+  remove.type = "button";
+  remove.setAttribute("aria-label", `「${file.name}」を取り消す`);
+  remove.addEventListener("click", () => { removeFile(entry); query.focus(); });
+  files.push(entry);
+  updateSend();
+  try {
+    const response = await api("/api/files", {
+      method: "POST",
+      headers: { "X-File-Name": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error([400, 413, 415].includes(response.status) ? result.detail : "");
+    Object.assign(entry, result);
+    item.classList.remove("uploading");
+    updateSend();
+    return "";
+  } catch (error) {
+    const cancelled = !files.includes(entry);
+    removeFile(entry);
+    return cancelled ? "" : `${file.name}: ${error instanceof TypeError || !error.message ? "添付できませんでした。もう一度試してください" : error.message}`;
+  }
+}
+
+$("attach").addEventListener("click", () => $("file-input").click());
+$("file-input").addEventListener("change", async (event) => {
+  const chosen = [...event.target.files];
+  event.target.value = ""; // 同じファイルをもう一度選べるようにする
+  const errors = [], uploads = [];
+  for (const file of chosen) {
+    const problem = fileProblem(file);
+    if (problem) errors.push(`${file.name}: ${problem}`);
+    else uploads.push(upload(file));
+  }
+  showFileErrors(errors);
+  query.focus();
+  const failed = (await Promise.all(uploads)).filter(Boolean);
+  if (failed.length) showFileErrors([...errors, ...failed]);
+});
+
+function addQuestion(parent, text, names) {
+  const box = add(parent, "div", "question", text);
+  if (!names.length) return;
+  const items = add(box, "ul", "attached");
+  names.forEach((name) => add(items, "li", "", name));
+}
+
+// ---------- 質問と回答 ----------
+
+async function ask(text, attached) {
   const run = { controller: new AbortController(), taskId: null, stopping: false };
   running = run;
   updateSend();
   welcome.hidden = true;
-  add(messages, "div", "question", text);
+  addQuestion(messages, text, attached.map((file) => file.name));
   const { column, body } = addAnswer(messages);
   const isNew = !conversationId;
   scrollToBottom();
@@ -107,7 +199,11 @@ async function ask(text) {
     const response = await api("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: text, conversation_id: conversationId }),
+      body: JSON.stringify({
+        query: text,
+        conversation_id: conversationId,
+        files: attached.map(({ id, type }) => ({ id, type })),
+      }),
       signal: run.controller.signal,
     });
     if (!response.ok) throw new Error("質問を送れませんでした。");
@@ -167,10 +263,12 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   if (running) return stop();
   const text = query.value.trim();
-  if (!text) return;
+  if (send.disabled) return;
+  const attached = files;
+  clearFiles();
   query.value = "";
   resizeQuery();
-  ask(text);
+  ask(text, attached);
 });
 
 query.addEventListener("input", () => { resizeQuery(); updateSend(); });
@@ -290,6 +388,7 @@ function showConversation(id) {
   view += 1;
   conversationId = id;
   messages.replaceChildren();
+  clearFiles();
   closePanel();
   older.hidden = true;
   welcome.hidden = id !== null;
@@ -350,7 +449,7 @@ async function loadConversations(lastId = "") {
 }
 
 function addMessage(parent, id, message) {
-  add(parent, "div", "question", message.query);
+  addQuestion(parent, message.query, message.files);
   const { column, body } = addAnswer(parent);
   body.classList.remove("waiting");
   renderMarkdown(body, message.answer);
@@ -421,5 +520,7 @@ api("/api/config").then((r) => r.json()).then((config) => {
   query.placeholder = config.placeholder;
   $("notice").textContent = config.notice;
   $("user-name").textContent = config.user_name;
+  setUpAttachments(config.attachments);
+  updateSend();
   query.focus();
 });

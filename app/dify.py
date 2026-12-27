@@ -2,18 +2,35 @@
 
 import json
 import logging
+import mimetypes
 from collections.abc import AsyncIterator
 
 import httpx
 
 log = logging.getLogger("dify_chat")
 FAILED = "回答を作成できませんでした。時間をおいて試してください。"
+FAILED_WITH_FILES = "回答を作成できませんでした。添付ファイルを読み取れなかった可能性があります。ファイルを確認するか、添付を外して試してください。"
 PAGE_SIZE = 50
 
 
+# 添付の種類ごとの拡張子（Dify 1.20 の constants と同じ）。どの種類を受け付けるかと上限は、Dify の設定から取る
+FILE_TYPES = {
+    "image": ["jpg", "jpeg", "png", "webp", "gif", "svg"],
+    "document": ["txt", "markdown", "md", "mdx", "pdf", "html", "htm", "xlsx", "xls", "docx", "csv", "vtt", "properties", "odt"],
+    "audio": ["mp3", "m4a", "wav", "amr", "mpga"],
+    "video": ["mp4", "mov", "mpeg", "webm"],
+}
+SIZE_LIMITS = {
+    "image": "image_file_size_limit",
+    "document": "file_size_limit",
+    "audio": "audio_file_size_limit",
+    "video": "video_file_size_limit",
+}
+
+
 class DifyError(Exception):
-    def __init__(self, not_found: bool):
-        self.not_found = not_found
+    def __init__(self, status: int | None = None):
+        self.status = status  # Dify が返した状態コード。通信できなかった場合は None
 
 
 class Dify:
@@ -32,7 +49,7 @@ class Dify:
         await self.client.aclose()
         await self.files.aclose()
 
-    async def chat(self, user: str, query: str, conversation_id: str) -> AsyncIterator[dict]:
+    async def chat(self, user: str, query: str, conversation_id: str, files: list[dict]) -> AsyncIterator[dict]:
         """質問を送り、画面に必要なイベントだけを返す。
 
         start（task_id, conversation_id）/ delta（text）/ replace（text）/ end（message_id, citations）/ error（message）
@@ -43,6 +60,7 @@ class Dify:
             "response_mode": "streaming",
             "conversation_id": conversation_id,
             "user": user,
+            "files": [{"type": f["type"], "transfer_method": "local_file", "upload_file_id": f["id"]} for f in files],
         }
         started = False
         try:
@@ -77,7 +95,7 @@ class Dify:
                             "chat: フロー失敗 code=%s conversation_id=%s run_id=%s",
                             event.get("code"), event.get("conversation_id"), event.get("workflow_run_id"),
                         )
-                        yield {"type": "error", "message": FAILED}
+                        yield {"type": "error", "message": FAILED_WITH_FILES if files else FAILED}
                         return
                     elif kind == "workflow_finished" and data.get("status") == "stopped":
                         yield {"type": "end"}
@@ -121,6 +139,7 @@ class Dify:
                     "answer": m["answer"],
                     "failed": m["status"] == "error",
                     "citations": self._citations(m.get("retriever_resources")),
+                    "files": [f["filename"] for f in m.get("message_files") or [] if f.get("belongs_to") == "user"],
                 }
                 for m in sorted(page["data"], key=lambda m: m["created_at"])
             ],
@@ -128,6 +147,30 @@ class Dify:
 
     async def delete_conversation(self, user: str, conversation_id: str) -> None:
         await self._call("DELETE", f"/conversations/{conversation_id}", json={"user": user})
+
+    async def attachments(self) -> dict | None:
+        """添付の条件。extensions は 拡張子 -> {type, max_mb}。Dify で添付が無効なら None。"""
+        params = await self._call("GET", "/parameters")
+        config = params.get("file_upload") or {}
+        if not config.get("enabled") or "local_file" not in config.get("allowed_file_upload_methods", []):
+            return None
+        limits = params["system_parameters"]
+        allowed = config.get("allowed_file_types") or []
+        extensions = {}
+        for type_, names in FILE_TYPES.items():
+            for name in names:
+                if type_ in allowed:
+                    extensions[name] = {"type": type_, "max_mb": limits[SIZE_LIMITS[type_]]}
+        if "custom" in allowed:
+            for name in config.get("allowed_file_extensions") or []:
+                name = name.lower().lstrip(".")
+                known = next((t for t, names in FILE_TYPES.items() if name in names), "document")
+                extensions.setdefault(name, {"type": "custom", "max_mb": limits[SIZE_LIMITS[known]]})
+        return {"extensions": extensions, "max_files": min(config["number_limits"], limits["workflow_file_upload_limit"])}
+
+    async def upload(self, user: str, name: str, data: bytes) -> str:
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        return (await self._call("POST", "/files/upload", data={"user": user}, files={"file": (name, data, mime)}))["id"]
 
     def _citations(self, resources: list | None) -> list[dict]:
         """画面に出す引用元。元ファイルを開くときは id だけを受け取り、文書はサーバー側で調べ直す。"""
@@ -146,7 +189,7 @@ class Dify:
         """引用元の（文書名, 元ファイル, 抜粋）。本人の会話の、その回答で引用された文書だけを返す。"""
         resource = await self._find_resource(user, conversation_id, message_id, segment_id)
         if not self.dataset_api_key or not resource or not resource.get("dataset_id") or not resource.get("document_id"):
-            raise DifyError(not_found=True)
+            raise DifyError(404)
         path = f"/datasets/{resource['dataset_id']}/documents/{resource['document_id']}/download"
         link = await self._call("GET", path, headers={"Authorization": f"Bearer {self.dataset_api_key}"})
         url = self.client.base_url.join(link["url"])  # Dify の設定によって、ホスト名の無い URL が返る
@@ -156,7 +199,7 @@ class Dify:
         except httpx.HTTPError as e:
             # 例外の文には署名付きの URL が入るため、ログに出さない
             log.error("source: 元ファイルを取得できません %s host=%s", type(e).__name__, url.host)
-            raise DifyError(not_found=False) from e
+            raise DifyError() from e
         return resource.get("document_name") or "document", resp.content, resource.get("content") or ""
 
     async def _find_resource(self, user: str, conversation_id: str, message_id: str, segment_id: str) -> dict | None:
@@ -178,9 +221,9 @@ class Dify:
                 return resp.json() if resp.content else {}
         except (httpx.HTTPError, ValueError) as e:
             log.error("api: Dify との通信に失敗 %s", type(e).__name__)
-            raise DifyError(not_found=False) from e
+            raise DifyError() from e
         log.error("api: Dify API エラー status=%s code=%s", resp.status_code, _error_code(resp.content))
-        raise DifyError(not_found=resp.status_code == 404)
+        raise DifyError(resp.status_code)
 
 
 def _error_code(body: bytes) -> str:

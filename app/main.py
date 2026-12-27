@@ -4,11 +4,12 @@ import os
 from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
-from urllib.parse import quote
+from typing import Literal
+from urllib.parse import quote, unquote
 from uuid import UUID
 
 import httpx
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,9 +31,15 @@ SECURITY_HEADERS = {
 log = logging.getLogger("dify_chat")
 
 
+class AttachedFile(BaseModel):
+    id: UUID
+    type: Literal["image", "document", "audio", "video", "custom"]
+
+
 class Question(BaseModel):
     query: str = Field(min_length=1, pattern=r"\S")
     conversation_id: UUID | None = None
+    files: list[AttachedFile] = []
 
 
 def create_app(settings: Settings, authority: str = ENTRA_AUTHORITY, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
@@ -93,14 +100,38 @@ def create_app(settings: Settings, authority: str = ENTRA_AUTHORITY, transport: 
 
     @app.get("/api/config")
     async def config(user: dict = Depends(auth.require_user)):
-        return {**branding.texts, "user_name": user["name"]}
+        try:
+            attachments = await dify.attachments()
+        except DifyError:
+            attachments = None  # 添付が使えなくても、画面は表示する
+        return {**branding.texts, "user_name": user["name"], "attachments": attachments}
+
+    @app.post("/api/files")
+    async def upload(request: Request, user: dict = Depends(auth.require_user)):
+        """本文にファイルの中身、X-File-Name に URL エンコードした名前を受け取る。"""
+        name = unquote(request.headers.get("x-file-name", "")).replace("\\", "/").rsplit("/", 1)[-1]
+        rule = ((await dify.attachments()) or {"extensions": {}})["extensions"].get(name.rsplit(".", 1)[-1].lower())
+        if not rule or "." not in name:
+            raise HTTPException(415, "この形式のファイルは添付できません")
+        data = bytearray()
+        async for chunk in request.stream():
+            data += chunk
+            if len(data) > rule["max_mb"] * 1024 * 1024:
+                raise HTTPException(413, f"{rule['max_mb']}MBを超えるファイルは添付できません")
+        if not data:
+            raise HTTPException(400, "空のファイルは添付できません")
+        file_id = await dify.upload(user["oid"], name, bytes(data))
+        log.info("upload: oid=%s bytes=%s", user["oid"], len(data))
+        return {"id": file_id, "type": rule["type"]}
 
     @app.post("/api/chat")
     async def chat(question: Question, user: dict = Depends(auth.require_user)):
         log.info("chat: oid=%s", user["oid"])
 
+        files = [{"id": str(f.id), "type": f.type} for f in question.files]
+
         async def events():
-            async for event in dify.chat(user["oid"], question.query, str(question.conversation_id or "")):
+            async for event in dify.chat(user["oid"], question.query, str(question.conversation_id or ""), files):
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(events(), media_type="text/event-stream")
@@ -112,8 +143,10 @@ def create_app(settings: Settings, authority: str = ENTRA_AUTHORITY, transport: 
 
     @app.exception_handler(DifyError)
     async def dify_error(request: Request, error: DifyError):
-        if error.not_found:
+        if error.status == 404:
             return JSONResponse({"detail": "見つかりません"}, 404)
+        if error.status in (413, 415):
+            return JSONResponse({"detail": "Dify がこのファイルを受け付けませんでした"}, error.status)
         return JSONResponse({"detail": "Dify から応答を得られません"}, 502)
 
     @app.get("/api/conversations")

@@ -33,7 +33,11 @@
       <div id="messages"></div>
     </div>
     <form id="form">
+      <ul id="files" aria-label="添付するファイル"></ul>
+      <p id="file-error" class="error" role="alert" hidden></p>
       <div class="composer">
+        <button id="attach" type="button" hidden>添付</button>
+        <input id="file-input" type="file" multiple hidden>
         <textarea id="query" rows="1" aria-label="質問"></textarea>
         <button id="send" type="submit">送信</button>
       </div>
