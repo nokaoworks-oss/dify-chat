@@ -1,7 +1,11 @@
+import asyncio
+import io
 import json
 import logging
 import shutil
 import time
+import zipfile
+from base64 import b64encode
 from pathlib import Path
 
 from urllib.parse import quote
@@ -9,6 +13,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from itsdangerous import TimestampSigner
 from joserfc.jwk import RSAKey
 
 from app import auth, documents
@@ -152,6 +157,132 @@ def test_cache(client, fakes):
     assert client.get("/sample/api/conversations").headers["cache-control"] == "no-store"
 
 
+def test_old_cookie_is_useless_after_logout(client, fakes):
+    login(client, fakes)
+    (cookie,) = client.cookies.jar
+    client.post("/auth/logout")
+    thief = make_client(fakes)
+    thief.cookies.set(cookie.name, cookie.value)
+    assert thief.get("/sample/api/config").status_code == 401
+    assert login(client, fakes).status_code == 303
+    assert client.get("/sample/api/config").status_code == 200
+
+
+@pytest.mark.parametrize("extra,status", [({}, 307), ({"sid": "x"}, 200)])
+def test_cookie_from_before_update_requires_login(client, extra, status):
+    session = {"user": {"oid": "user-a", "name": "", "exp": time.time() + 60, **extra}}
+    value = TimestampSigner(ENV["SESSION_SECRET"]).sign(b64encode(json.dumps(session).encode())).decode()
+    assert client.get("/sample/", headers={"Cookie": f"dify_chat_8443={value}"}).status_code == status
+
+
+def test_nothing_about_apps_is_shown_before_login(client):
+    assert client.get("/sample/icon").status_code == 401
+    assert client.get("/sample/theme.css").status_code == 401
+    assert client.get("/none/").headers["location"] == "/auth/login?next=none"
+
+
+def test_denied_requests_are_logged(client, caplog):
+    client.get("/sample/api/config")
+    client.post("/sample/api/chat%0Afake", headers={"Origin": "https://evil.test"})
+    lines = [r.getMessage() for r in caplog.records if "denied" in r.getMessage()]
+    assert "status=401" in lines[0] and "client=testclient" in lines[0]
+    assert "status=403" in lines[1] and not any("\n" in line for line in lines)
+
+
+# ---------- 制限 ----------
+
+def test_body_is_not_read_before_login_nor_beyond_limit(client, fakes):
+    """クライアントが送り続けても、必要な分しか読まない。"""
+    def read_until_answer(cookie=""):
+        sent = answer = 0
+
+        async def receive():
+            nonlocal sent
+            if answer:
+                return {"type": "http.disconnect"}
+            sent += 100_000
+            assert sent < 50_000_000
+            return {"type": "http.request", "body": b"a" * 100_000, "more_body": True}
+
+        async def send(message):
+            nonlocal answer
+            answer = answer or message["status"]
+
+        headers = [(b"origin", URL.encode()), (b"content-type", b"application/json"), (b"cookie", cookie.encode())]
+        asyncio.run(client.app({
+            "type": "http", "method": "POST", "path": "/sample/api/chat", "raw_path": b"/sample/api/chat", "root_path": "",
+            "scheme": "https", "query_string": b"", "headers": headers, "client": ("192.0.2.1", 1), "server": ("chat.test", 8443),
+        }, receive, send))
+        return answer, sent
+
+    assert read_until_answer() == (401, 0)
+    login(client, fakes)
+    (cookie,) = client.cookies.jar
+    assert read_until_answer(f"{cookie.name}={cookie.value}") == (413, 200_000)
+
+
+def test_query_length(client, fakes, apps):
+    edit(apps / "sample" / "branding.toml", "query_chars = 10000", "query_chars = 5")
+    login(client, fakes)
+    assert client.get("/sample/api/config").json()["query_chars"] == 5
+    assert ask(client, "😀" * 5)[-1]["type"] == "end"
+    r = client.post("/sample/api/chat", json={"query": "あ" * 6})
+    assert r.status_code == 413 and "5文字" in r.json()["detail"]
+
+
+def test_running_per_user(client, fakes):
+    """画面を閉じても、Dify が回答を終えるまでは実行中として数える。"""
+    login(client, fakes)
+    (cookie,) = client.cookies.jar
+    release = None
+
+    async def slow(user, *_):
+        await release.wait()
+        yield {"type": "end"}
+
+    async def run():
+        nonlocal release
+        release = asyncio.Event()
+        chat = client.app.state.catalog.all()["sample"]
+        chat.dify.chat = slow
+
+        async def post(http):
+            return await http.post("/sample/api/chat", json={"query": "x"})
+
+        def user():
+            return httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=client.app), base_url=URL,
+                headers={"Origin": URL, "Cookie": f"{cookie.name}={cookie.value}"},
+            )
+
+        async with user() as http:
+            tasks = [asyncio.create_task(post(http)) for _ in range(2)]
+            await asyncio.sleep(0.2)
+            assert (await post(http)).status_code == 429
+            tasks[0].cancel()  # 画面を閉じた
+            await asyncio.sleep(0.1)
+            assert (await post(http)).status_code == 429
+            release.set()
+            assert (await tasks[1]).status_code == 200
+            assert (await post(http)).status_code == 200
+            assert chat.running["user-a"] == 0
+
+    asyncio.run(run())
+
+
+def test_huge_office_file_is_not_converted():
+    def docx(size):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("word/media/a.png", b"\0" * size)
+        return buffer.getvalue()
+
+    assert documents._expansion(docx(2 * 1024 * 1024)) > 1024 * 1024
+    started = time.time()
+    assert documents.preview("a.docx", docx(200 * 1024 * 1024), "", 100) == {"kind": "none"}
+    assert time.time() - started < 5
+
+
 # ---------- 質問と回答 ----------
 
 def test_chat_continues_conversation(client, fakes):
@@ -179,7 +310,7 @@ def test_cannot_use_other_users_conversation(client, fakes):
     assert [e["type"] for e in events] == ["error"]
 
 
-@pytest.mark.parametrize("query,message", [("失敗", "作成できませんでした"), ("切断", "途中で終わりました")])
+@pytest.mark.parametrize("query,message", [("失敗", "作成できませんでした"), ("切断", "途中で終わりました"), ("混雑", "混み合っています")])
 def test_failure_is_shown_without_detail(client, fakes, query, message):
     login(client, fakes)
     events = ask(client, query)
@@ -389,12 +520,12 @@ def test_without_dataset_key_only_excerpt(fakes):
 
 def test_long_table_and_unknown_page():
     rows = "\n".join(str(i) for i in range(documents.MAX_ROWS + 1)).encode()
-    (sheet,) = documents.preview("a.csv", rows, "")["sheets"]
+    (sheet,) = documents.preview("a.csv", rows, "", 1)["sheets"]
     assert len(sheet["rows"]) == documents.MAX_ROWS and sheet["truncated"]
     data = FILES["規程.pdf"][0]
-    assert documents.preview("a.pdf", data, "どこにも無い文章") == {"kind": "pdf", "page": None}
+    assert documents.preview("a.pdf", data, "どこにも無い文章", 1) == {"kind": "pdf", "page": None}
     assert documents.find_page(data, "XXXXXX Travel expenses YYYYYY") == 2  # 一部だけ一致
-    assert documents.preview("a.pdf", b"%PDF-broken", "x") == {"kind": "pdf", "page": None}
+    assert documents.preview("a.pdf", b"%PDF-broken", "x", 1) == {"kind": "pdf", "page": None}
 
 
 # ---------- 添付 ----------
@@ -490,6 +621,9 @@ def test_branding_is_applied(fakes, apps):
     ('title = "AIチャット"', ""),
     ('icon = "icon.svg"', 'icon = "none.png"'),
     ('icon = "icon.svg"', 'icon = ".env"'),
+    ("[colors]", "colors = 1\n[other]"),
+    ("running_per_user = 2", "running_per_user = 0"),
+    ("query_chars = 10000", 'query_chars = "10000"'),
 ])
 def test_wrong_branding_is_rejected(apps, old, new):
     edit(apps / "sample" / "branding.toml", old, new)

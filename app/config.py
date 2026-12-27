@@ -21,6 +21,7 @@ APP_ID = r"[a-z0-9][a-z0-9-]*"  # 業務名。URL に使う
 RESERVED_IDS = ["auth", "static", "healthz"]  # 共通の URL と重なる名前
 TEXT_KEYS = ["title", "welcome", "placeholder", "notice"]
 COLOR_KEYS = ["primary", "on_primary", "background", "sidebar", "text", "user_message"]
+LIMIT_KEYS = ["query_chars", "running_per_user", "preview_mb"]
 ICON_TYPES = {".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
 
@@ -32,6 +33,7 @@ class ConfigError(Exception):
 class Branding:
     texts: dict[str, str]
     colors: dict[str, str]
+    limits: dict[str, int]
     icon: Path
 
     @property
@@ -69,19 +71,22 @@ def load_branding(folder: Path) -> Branding:
         raise ConfigError(f"{path} を読めません: {e}") from e
 
     texts = {k: data.get(k) for k in TEXT_KEYS}
-    colors = {k: data.get("colors", {}).get(k) for k in COLOR_KEYS}
+    tables = {name: data[name] if isinstance(data.get(name), dict) else {} for name in ("colors", "limits")}
+    colors = {k: tables["colors"].get(k) for k in COLOR_KEYS}
+    limits = {k: tables["limits"].get(k) for k in LIMIT_KEYS}
     errors = [f"{k} を文字列で指定してください" for k, v in texts.items() if not isinstance(v, str)]
     errors += [
         f"colors.{k} を #RRGGBB で指定してください"
         for k, v in colors.items()
         if not isinstance(v, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", v)
     ]
+    errors += [f"limits.{k} を 1 以上の整数で指定してください" for k, v in limits.items() if type(v) is not int or v < 1]
     icon = folder / Path(str(data.get("icon", ""))).name
     if icon.suffix.lower() not in ICON_TYPES or not icon.is_file():
         errors.append(f"icon の画像がありません（使える形式: {' '.join(ICON_TYPES)}）")
     if errors:
         raise ConfigError(f"{path}: " + " / ".join(errors))
-    return Branding(texts=texts, colors=colors, icon=icon)
+    return Branding(texts=texts, colors=colors, limits=limits, icon=icon)
 
 
 def read_env(path: Path) -> dict[str, str]:

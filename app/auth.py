@@ -2,6 +2,7 @@
 
 import logging
 import re
+import secrets
 import time
 from html import escape
 
@@ -16,6 +17,7 @@ from .config import APP_ID, Settings
 
 SESSION_SECONDS = 8 * 60 * 60
 log = logging.getLogger("dify_chat")
+_logged_out: dict[str, float] = {}  # ログアウトしたログインの ID -> 期限。控えておいた古い Cookie を使えなくする
 
 PAGE = """<!doctype html><html lang="ja"><meta charset="utf-8"><title>{title}</title>
 <link rel="stylesheet" href="/static/style.css">
@@ -36,7 +38,8 @@ def valid_app_id(value: str) -> str:
 def current_user(request: Request) -> dict | None:
     user = request.session.get("user")
     # Cookie の期限は応答のたびに延びるため、ログインからの経過時間は自分で確認する
-    return user if user and user["exp"] > time.time() else None
+    # sid が無いのは、アプリの更新前にログインした Cookie
+    return user if user and user["exp"] > time.time() and user.get("sid", "") not in {"", *_logged_out} else None
 
 
 def require_user(request: Request) -> dict:
@@ -99,6 +102,7 @@ def create_router(settings: Settings, authority: str, transport: httpx.AsyncBase
             log.warning("login: 拒否 oid=%s 理由=%s", claims.get("oid"), reason)
             return message_page("利用できません", "このアカウントでは利用できません。", 403, app_id)
         request.session["user"] = {
+            "sid": secrets.token_urlsafe(16),
             "oid": claims["oid"],
             "name": claims.get("name", ""),
             "exp": int(time.time()) + SESSION_SECONDS,
@@ -108,6 +112,11 @@ def create_router(settings: Settings, authority: str, transport: httpx.AsyncBase
 
     @router.post("/logout", status_code=204)
     async def logout(request: Request):
+        user = current_user(request)
+        if user:
+            for sid in [s for s, exp in _logged_out.items() if exp < time.time()]:
+                del _logged_out[sid]
+            _logged_out[user["sid"]] = user["exp"]
         request.session.clear()
 
     @router.get("/logged-out")

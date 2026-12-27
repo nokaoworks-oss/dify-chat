@@ -4,6 +4,7 @@ import csv
 import io
 import logging
 import unicodedata
+import zipfile
 
 import mammoth
 from openpyxl import load_workbook
@@ -20,12 +21,18 @@ def is_pdf(data: bytes) -> bool:
     return data.startswith(b"%PDF-")
 
 
-def preview(name: str, data: bytes, excerpt: str) -> dict:
-    """表示用のデータ。kind は pdf / html / table / markdown / text / none（表示できない）。"""
+def preview(name: str, data: bytes, excerpt: str, max_mb: int) -> dict:
+    """表示用のデータ。kind は pdf / html / table / markdown / text / none（表示できない）。
+
+    max_mb は docx と xlsx の、展開で増える大きさの上限。変換が重くなり、他の利用者の画面まで遅くなるのを防ぐ。
+    """
     ext = name.rsplit(".", 1)[-1].lower()
     try:
         if is_pdf(data):
             return {"kind": "pdf", "page": _find_page_or_none(data, excerpt)}
+        if ext in ("docx", "xlsx") and _expansion(data) > max_mb * 1024 * 1024:
+            log.warning("source: 大きすぎるため変換しません ext=%s", ext)
+            return {"kind": "none"}
         if ext == "docx":
             return {"kind": "html", "html": mammoth.convert_to_html(io.BytesIO(data)).value}
         if ext == "xlsx":
@@ -40,6 +47,12 @@ def preview(name: str, data: bytes, excerpt: str) -> dict:
     except Exception as e:  # 壊れたファイルなどはライブラリごとに例外が違う。表示できなくてもダウンロードはできるようにする
         log.warning("source: 変換できません ext=%s %s", ext, type(e).__name__)
     return {"kind": "none"}
+
+
+def _expansion(data: bytes) -> int:
+    # 画像は圧縮されてもほとんど縮まないため、画像の多い文書はこの値が大きくならない
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return sum(max(0, f.file_size - f.compress_size) for f in archive.infolist())
 
 
 def to_text(data: bytes) -> str:

@@ -106,6 +106,8 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
         app.state.requests.append(body)
         if not authorized(request):
             return JSONResponse({"code": "unauthorized"}, 401)
+        if "混雑" in body["query"]:
+            return JSONResponse({"code": "invalid_param", "message": "Too many requests. Please try again later."}, 400)
         cid = body["conversation_id"]
         if cid and app.state.conversations.get(cid, {}).get("user") != body["user"]:
             return JSONResponse({"code": "not_found"}, 404)

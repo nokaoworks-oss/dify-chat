@@ -6,6 +6,7 @@ const form = $("form"), query = $("query"), send = $("send"), status = $("status
 let conversationId = null;
 let running = null; // 回答中の { controller, taskId, stopping }
 let attachments = null; // 添付の条件 { extensions: { 拡張子: { type, max_mb } }, max_files }。使えなければ null
+let queryChars = Infinity; // 質問の文字数の上限
 let files = []; // 送る前の添付 { name, item, id, type }。id はアップロードが終わると入る
 let view = 0; // 会話を切り替えるたびに増やし、前の会話の読み込み結果が遅れて届いても表示しない
 
@@ -207,7 +208,7 @@ async function ask(text, attached) {
       }),
       signal: run.controller.signal,
     });
-    if (!response.ok) throw new Error("質問を送れませんでした。");
+    if (!response.ok) throw new Error([413, 429].includes(response.status) ? (await response.json()).detail : "質問を送れませんでした。");
     let finished = false;
     for await (const event of readEvents(response)) {
       if (event.type === "start") {
@@ -265,6 +266,7 @@ form.addEventListener("submit", (event) => {
   if (running) return stop();
   const text = query.value.trim();
   if (send.disabled) return;
+  if ([...text].length > queryChars) return showFileErrors([`質問は${queryChars}文字以内で入力してください`]);
   const attached = files;
   clearFiles();
   query.value = "";
@@ -551,6 +553,7 @@ api("api/config").then((r) => r.json()).then((config) => {
   query.placeholder = config.placeholder;
   $("notice").textContent = config.notice;
   $("user-name").textContent = config.user_name;
+  queryChars = config.query_chars;
   setUpApps(config.apps);
   setUpAttachments(config.attachments);
   updateSend();

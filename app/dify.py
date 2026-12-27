@@ -10,6 +10,7 @@ import httpx
 log = logging.getLogger("dify_chat")
 FAILED = "回答を作成できませんでした。時間をおいて試してください。"
 FAILED_WITH_FILES = "回答を作成できませんでした。添付ファイルを読み取れなかった可能性があります。ファイルを確認するか、添付を外して試してください。"
+BUSY = "ただいま混み合っています。時間をおいて試してください。"
 PAGE_SIZE = 50
 
 
@@ -66,9 +67,13 @@ class Dify:
         try:
             async with self.client.stream("POST", "/chat-messages", json=payload) as resp:
                 if resp.status_code != 200:
-                    log.error("chat: Dify API エラー status=%s code=%s", resp.status_code, _error_code(await resp.aread()))
+                    body = await resp.aread()
+                    log.error("chat: Dify API エラー status=%s code=%s", resp.status_code, _error_code(body))
                     if resp.status_code == 404 and conversation_id:
                         yield {"type": "error", "message": "この会話は見つかりません。新しい会話を始めてください。"}
+                    elif resp.status_code == 429 or b"Too many requests" in body:
+                        # Dify で設定した同時実行数の上限。1.20 は 429 ではなく 400 invalid_param で返す
+                        yield {"type": "error", "message": BUSY}
                     else:
                         yield {"type": "error", "message": FAILED}
                     return

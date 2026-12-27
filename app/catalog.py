@@ -1,7 +1,8 @@
 """業務の一覧。apps/<業務名>/ を見て、追加や変更があれば読み直す（再起動は不要）。"""
 
 import logging
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
@@ -16,6 +17,7 @@ log = logging.getLogger("dify_chat")
 class Chat:
     branding: Branding
     dify: Dify
+    running: Counter = field(default_factory=Counter)  # 利用者ごとの、回答を作成中の質問の数
 
 
 class Catalog:

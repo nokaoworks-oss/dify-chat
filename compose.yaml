@@ -5,6 +5,11 @@ services:
     image: dify-chat
     restart: unless-stopped
     env_file: .env
+    mem_limit: ${MEM_LIMIT:?}
+    read_only: true
+    tmpfs: /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "${APP_PORT:?}:8443"
     volumes:
