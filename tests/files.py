@@ -2,9 +2,13 @@
 
 import io
 import zipfile
-from pathlib import Path
 
 from openpyxl import Workbook
+from PIL import Image
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+from pptx.util import Inches
 
 
 def pdf(pages: list[str]) -> bytes:
@@ -57,22 +61,42 @@ def xlsx() -> bytes:
     return out.getvalue()
 
 
-# 見た目を確かめるためのダミー（架空の内容）。中身は tests/samples にある
-SAMPLES = {
-    "ダミー_備品一覧.csv": "管理番号: B-002;品名: ﾌﾟﾛｼﾞｪｸﾀｰ;数量: 3;保管場所: 2階倉庫;備考: ケーブル付き",
-    "ダミー_案内ページ.html": "平日の9時から17時まで受け付けます。",
-    "ダミー_貸出予定.xlsx": "貸出日: 2026-04-08 00:00:00;品名: プロジェクター;数量: 1;借りる課: 広報課;費用: 0",
-    "ダミー_貸出要領.pdf": "貸出の期間は、原則として7日以内とする。",
-    "ダミー_説明会.pptx": "延長は1回だけできます",
-    "ダミー_利用手引.docx": "備品を壊したときは、すぐに管理担当へ連絡してください。",
-}
+def pptx() -> bytes:
+    """箇条書き、図形と画像、表のスライドを 1 枚ずつ。"""
+    deck = Presentation()
+    deck.slide_width, deck.slide_height = Inches(1280 / 96), Inches(720 / 96)
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "貸出"
+    body = slide.placeholders[1].text_frame
+    body.text = "期間は7日以内"
+    for text, level in (("延長は1回だけできます", 0), ("予約がないとき", 1)):
+        paragraph = body.add_paragraph()
+        paragraph.text, paragraph.level = text, level
+    body.add_paragraph().add_run().text = "返却日を守る"
+    body.paragraphs[3].runs[0].font.color.rgb = RGBColor(0xC0, 0x39, 0x2B)
+
+    shapes = deck.slides.add_slide(deck.slide_layouts[6]).shapes
+    for i, kind in enumerate((MSO_SHAPE.ROUNDED_RECTANGLE, MSO_SHAPE.RIGHT_ARROW, MSO_SHAPE.OVAL, MSO_SHAPE.DIAMOND)):
+        shapes.add_shape(kind, Inches(1 + i * 2), Inches(1), Inches(1), Inches(1))
+    shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(1), Inches(3), Inches(3), Inches(3))
+    image = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(image, "PNG")
+    shapes.add_picture(image, Inches(1), Inches(4))
+
+    table = deck.slides.add_slide(deck.slide_layouts[6]).shapes.add_table(2, 3, Inches(1), Inches(1), Inches(6), Inches(1)).table
+    table.cell(1, 0).text = "ノートパソコン"
+    out = io.BytesIO()
+    deck.save(out)
+    return out.getvalue()
+
 
 FILES = {
-    **{name: ((Path(__file__).parent / "samples" / name).read_bytes(), excerpt) for name, excerpt in SAMPLES.items()},
     "規程.pdf": (pdf(["Chapter 1 General", "Chapter 2 Travel expenses", "Chapter 3 Others"]), "Chapter 2\nTravel expenses"),
     "手引.docx": (docx(["旅費の手引", "領収書を添付する。"]), "領収書を添付する。"),
     "旅費.xlsx": (xlsx(), "区分: 宿泊;上限: 9800"),
     "一覧.csv": ("品名,数量\r\n鉛筆,10\r\n".encode("cp932"), "品名: 鉛筆;数量: 10"),
+    "説明会.pptx": (pptx(), "延長は1回だけできます"),
+    "案内.html": ("<h1>案内</h1><p>受付は9時から</p>".encode(), "受付は9時から"),
     "メモ.txt": ("申請は<b>5日前</b>まで".encode("cp932"), "申請は"),
     "案内.md": ("# 案内\n\n- 受付は**9時**から\n\n<script>window.hacked=1</script>".encode(), "受付は9時から"),
     "古い.doc": (b"\xd0\xcf\x11\xe0old", "古い形式の文書"),

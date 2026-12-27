@@ -123,4 +123,4 @@ venv/bin/python -m tests.dev_server   # 偽の Entra ID と Dify で http://loca
 
 `apps/<業務名>/.env` に `DIFY_BASE_URL` と `DIFY_APP_API_KEY` を入れておくと、dev_server のその業務は実物の Dify につながります。ログインは偽物なので、自分の PC での確認にだけ使います。
 
-「プレビューの確認」は偽の Dify につながり、「引用して」と送ると `tests/samples/` のダミー（CSV、HTML、Excel、PDF、PowerPoint、Word）を右パネルで開けます。会話一覧には、`tests/samples/answers/` の見本（スライド、表、図など）が最初から入っています。
+「プレビューの確認」は偽の Dify につながり、「引用して」と送ると、`tests/files.py` がその場で作るファイル（CSV、HTML、Excel、PDF、PowerPoint、Word など）を右パネルで開けます。「作って」と送ると、表や HTML を含む回答が返ります。

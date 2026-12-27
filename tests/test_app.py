@@ -30,7 +30,7 @@ from app.dify import DifyError
 from app.main import create_app
 
 from .fakes import API_KEY, CLIENT_ID, DATASET_API_KEY, TASK_ID, TENANT, create_fakes
-from .files import FILES, SAMPLES
+from .files import FILES
 
 URL = "https://chat.test:8443"
 FAKE = "https://fake.test"
@@ -526,44 +526,39 @@ def test_source_preview(client, fakes, files_url):
     assert all("authorization" not in h for h in fakes.state.file_headers)
 
 
-def test_sample_previews(client, fakes):
-    """tests/samples のダミーを、すべての形式で表示できる。"""
+def test_slides_and_html_previews(client, fakes):
     login(client, fakes)
     sources = ask_with_sources(client)
-    result = {name.rsplit(".", 1)[1]: client.get(sources[name][1]).json() for name in SAMPLES}
-    assert {ext: r["kind"] for ext, r in result.items()} == {
-        "csv": "table", "html": "html", "xlsx": "table", "pdf": "pdf", "pptx": "slides", "docx": "docx",
-    }
-    assert result["pdf"]["page"] == 2 and marked(result["csv"]["sheets"][0]) == [3] and marked(result["xlsx"]["sheets"][0]) == [4]
-    deck = result["pptx"]
-    assert (deck["width"], deck["height"], len(deck["slides"]), deck["truncated"]) == (1280, 720, 4, False)
-    body = deck["slides"][1]["shapes"][1]["text"]["paragraphs"]
+    assert client.get(sources["案内.html"][1]).json()["kind"] == "html"
+    deck = client.get(sources["説明会.pptx"][1]).json()
+    assert deck["kind"] == "slides"
+    assert (deck["width"], deck["height"], len(deck["slides"]), deck["truncated"]) == (1280, 720, 3, False)
+    body = deck["slides"][0]["shapes"][1]["text"]["paragraphs"]
     assert ["".join(run["t"] for run in p["runs"]) for p in body][1] == "延長は1回だけできます"
     assert body[0]["bullet"] and body[2]["left"] > body[0]["left"] and body[3]["runs"][0]["color"] == "#c0392b"
-    flow = deck["slides"][2]["shapes"]
+    flow = deck["slides"][1]["shapes"]
     assert {"roundRect", "rightArrow", "ellipse", "diamond", "line"} <= {s.get("shape") for s in flow}
     (picture,) = [s for s in flow if "image" in s]
     assert deck["images"][picture["image"]].startswith("data:image/png;base64,")
-    (table,) = [s["table"] for s in deck["slides"][3]["shapes"] if "table" in s]
+    (table,) = [s["table"] for s in deck["slides"][2]["shapes"] if "table" in s]
     assert len(table["cols"]) == 3 and table["rows"][1]["cells"][0]["text"]["paragraphs"][0]["runs"][0]["t"] == "ノートパソコン"
 
 
 def test_find_in_pdf(client, fakes):
     login(client, fakes)
     sources = ask_with_sources(client)
-    _, url = sources["ダミー_貸出要領.pdf"]
+    _, url = sources["規程.pdf"]
     find = lambda text: client.get(url + "/find", params={"text": text}).json()["pages"]
-    assert find("３日 前") == [2] and find("第3条") == [2]  # 全角と半角、空白の違いは無視する
+    assert find("ＴＲＡＶＥＬ  expenses") == [2] and find("Chapter3") == [3]  # 全角と半角、空白の違いは無視する
     assert find("ありません") == find(" ") == find("") == []
-    pages = find("備品")
-    assert pages == sorted(pages) and set(pages) == {1, 3}
-    r = client.get(url + "/file", params={"find": "備品", "hit": 1})
+    assert find("Chapter") == [1, 2, 3]
+    r = client.get(url + "/file", params={"find": "Chapter", "hit": 0})
     assert r.headers["content-type"] == "application/pdf" and set(highlights(r.content)) == {1, 2, 3}  # 2 ページ目は引用箇所
-    assert client.get(url + "/file?find=備品&download=true").content == FILES["ダミー_貸出要領.pdf"][0]  # 元ファイルには印を付けない
+    assert client.get(url + "/file?find=Chapter&download=true").content == FILES["規程.pdf"][0]  # 元ファイルには印を付けない
     assert client.get(sources["メモ.txt"][1] + "/find?text=申請").json() == {"pages": []}  # 他の形式は画面側で探す
     assert client.get(url + "/find", params={"text": "あ" * 201}).status_code == 422
     client.cookies.clear()
-    assert client.get(url + "/find?text=備品").status_code == 401
+    assert client.get(url + "/find?text=Chapter").status_code == 401
 
 
 def test_find_ignores_split_letters():
