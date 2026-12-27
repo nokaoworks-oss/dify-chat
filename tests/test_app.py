@@ -6,24 +6,31 @@ import shutil
 import time
 import zipfile
 from base64 import b64encode
+from datetime import datetime
 from pathlib import Path
 
 from urllib.parse import quote
 
 import httpx
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 import pytest
+from docx import Document
 from fastapi.testclient import TestClient
 from itsdangerous import TimestampSigner
 from joserfc.jwk import RSAKey
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Border, Font, PatternFill, Side
+from pptx import Presentation
 
-from app import auth, documents
+from app import auth, documents, sheets
 from app.catalog import Catalog
 from app.config import ConfigError, load_app, load_settings
 from app.dify import DifyError
 from app.main import create_app
 
 from .fakes import API_KEY, CLIENT_ID, DATASET_API_KEY, TASK_ID, TENANT, create_fakes
-from .files import FILES
+from .files import FILES, SAMPLES
 
 URL = "https://chat.test:8443"
 FAKE = "https://fake.test"
@@ -369,6 +376,19 @@ def test_history(client, fakes):
     assert "1回目" in page["messages"][0]["answer"] and not page["has_more"]
 
 
+def test_time_and_tokens_are_shown_for_new_and_past_answers(client, fakes):
+    login(client, fakes)
+    start, *_, end = ask(client, "数えて")
+    asked_at = fakes.state.conversations[start["conversation_id"]]["messages"][0]["created_at"]
+    assert start["asked_at"] == asked_at and abs(end["answered_at"] - time.time()) < 60
+    assert (end["question_tokens"], end["answer_tokens"]) == (1234, 56)
+    ask(client, "失敗", start["conversation_id"])
+    past, failed = client.get(f"/sample/api/conversations/{start['conversation_id']}/messages").json()["messages"]
+    assert (past["asked_at"], past["answered_at"]) == (asked_at, asked_at + 61)
+    assert (past["question_tokens"], past["answer_tokens"]) == (1234, 56)
+    assert (failed["question_tokens"], failed["answer_tokens"]) == (0, 0)
+
+
 def test_messages_are_oldest_first_even_if_dify_returns_reverse(client, fakes):
     login(client, fakes)
     cid = ask(client, "1")[0]["conversation_id"]
@@ -420,6 +440,21 @@ def test_history_is_shown_even_if_expired_ones_cannot_be_deleted(client, fakes, 
 
     monkeypatch.setattr("app.dify.Dify.delete_expired", fail)
     assert names(client) == ["質問"]
+
+
+def test_rename(client, fakes):
+    login(client, fakes)
+    cid = ask(client, "元の名前")[0]["conversation_id"]
+    url = f"/sample/api/conversations/{cid}/name"
+    assert client.put(url, json={"name": " 新しい名前 "}).status_code == 204
+    assert names(client) == ["新しい名前"]
+    for wrong in ("", "  ", "あ" * 101):
+        assert client.put(url, json={"name": wrong}).status_code == 422
+    assert client.put(url, json={"name": "x"}, headers={"Origin": "https://chat.test"}).status_code == 403
+    other = make_client(fakes)
+    login(other, fakes, oid="user-b")
+    assert other.put(url, json={"name": "他人が変更"}).status_code == 404
+    assert names(client) == ["新しい名前"]
 
 
 def test_delete(client, fakes):
@@ -478,26 +513,96 @@ def test_source_preview(client, fakes, files_url):
     sources = ask_with_sources(client)
     result = {name: client.get(url).json() for name, (c, url) in sources.items() if c["openable"]}
     assert result["規程.pdf"] == {"kind": "pdf", "page": 2}
-    assert result["手引.docx"]["kind"] == "html" and "<p>領収書を添付する。</p>" in result["手引.docx"]["html"]
-    assert result["旅費.xlsx"]["sheets"] == [
-        {"name": "旅費", "rows": [["区分", "上限"], ["宿泊", "9800"]], "truncated": False},
-        {"name": "空欄あり", "rows": [["", "値"]], "truncated": False},
+    assert result["手引.docx"] == {"kind": "docx"}
+    assert [(s["name"], texts(s), marked(s)) for s in result["旅費.xlsx"]["sheets"]] == [
+        ("旅費", [["区分", "上限"], ["宿泊", "9800"]], [2]),
+        ("空欄あり", [["", "値"]], []),
     ]
-    assert result["一覧.csv"]["sheets"][0]["rows"] == [["品名", "数量"], ["鉛筆", "10"]]
+    (sheet,) = result["一覧.csv"]["sheets"]
+    assert texts(sheet) == [["品名", "数量"], ["鉛筆", "10"]] and marked(sheet) == [2]
     assert result["メモ.txt"] == {"kind": "text", "text": "申請は<b>5日前</b>まで"}
     assert result["案内.md"]["kind"] == "markdown"
     assert result["古い.doc"] == result["壊れた.docx"] == {"kind": "none"}
     assert all("authorization" not in h for h in fakes.state.file_headers)
 
 
+def test_sample_previews(client, fakes):
+    """tests/samples のダミーを、すべての形式で表示できる。"""
+    login(client, fakes)
+    sources = ask_with_sources(client)
+    result = {name.rsplit(".", 1)[1]: client.get(sources[name][1]).json() for name in SAMPLES}
+    assert {ext: r["kind"] for ext, r in result.items()} == {
+        "csv": "table", "html": "html", "xlsx": "table", "pdf": "pdf", "pptx": "slides", "docx": "docx",
+    }
+    assert result["pdf"]["page"] == 2 and marked(result["csv"]["sheets"][0]) == [3] and marked(result["xlsx"]["sheets"][0]) == [4]
+    deck = result["pptx"]
+    assert (deck["width"], deck["height"], len(deck["slides"]), deck["truncated"]) == (1280, 720, 4, False)
+    body = deck["slides"][1]["shapes"][1]["text"]["paragraphs"]
+    assert ["".join(run["t"] for run in p["runs"]) for p in body][1] == "延長は1回だけできます"
+    assert body[0]["bullet"] and body[2]["left"] > body[0]["left"] and body[3]["runs"][0]["color"] == "#c0392b"
+    flow = deck["slides"][2]["shapes"]
+    assert {"roundRect", "rightArrow", "ellipse", "diamond", "line"} <= {s.get("shape") for s in flow}
+    (picture,) = [s for s in flow if "image" in s]
+    assert deck["images"][picture["image"]].startswith("data:image/png;base64,")
+    (table,) = [s["table"] for s in deck["slides"][3]["shapes"] if "table" in s]
+    assert len(table["cols"]) == 3 and table["rows"][1]["cells"][0]["text"]["paragraphs"][0]["runs"][0]["t"] == "ノートパソコン"
+
+
+def test_find_in_pdf(client, fakes):
+    login(client, fakes)
+    sources = ask_with_sources(client)
+    _, url = sources["ダミー_貸出要領.pdf"]
+    find = lambda text: client.get(url + "/find", params={"text": text}).json()["pages"]
+    assert find("３日 前") == [2] and find("第3条") == [2]  # 全角と半角、空白の違いは無視する
+    assert find("ありません") == find(" ") == find("") == []
+    pages = find("備品")
+    assert pages == sorted(pages) and set(pages) == {1, 3}
+    r = client.get(url + "/file", params={"find": "備品", "hit": 1})
+    assert r.headers["content-type"] == "application/pdf" and set(highlights(r.content)) == {1, 2, 3}  # 2 ページ目は引用箇所
+    assert client.get(url + "/file?find=備品&download=true").content == FILES["ダミー_貸出要領.pdf"][0]  # 元ファイルには印を付けない
+    assert client.get(sources["メモ.txt"][1] + "/find?text=申請").json() == {"pages": []}  # 他の形式は画面側で探す
+    assert client.get(url + "/find", params={"text": "あ" * 201}).status_code == 422
+    client.cookies.clear()
+    assert client.get(url + "/find?text=備品").status_code == 401
+
+
+def test_find_ignores_split_letters():
+    assert documents._search_key("ﾌﾟﾛｼﾞｪｸﾀｰ") == documents._search_key("プロジェクター")
+
+
+def texts(sheet):
+    rows = [{c["c"]: c.get("v", "") for c in row["cells"]} for row in sheet["rows"]]
+    return [[row.get(i, "") for i in range(len(sheet["cols"]))] for row in rows]
+
+
+def marked(sheet):
+    return [row["n"] for row in sheet["rows"] if row["marked"]]
+
+
+def highlights(data):
+    """マーカーの付いたページと、その範囲の文字。"""
+    found = {}
+    with pdfium.PdfDocument(data) as pdf:
+        for number in range(len(pdf)):
+            page = pdf[number]
+            for i in range(pdfium_c.FPDFPage_GetAnnotCount(page)):
+                note = pdfium_c.FPDFPage_GetAnnot(page, i)
+                box = pdfium_c.FS_RECTF()
+                pdfium_c.FPDFAnnot_GetRect(note, box)
+                pdfium_c.FPDFPage_CloseAnnot(note)
+                found[number + 1] = page.get_textpage().get_text_bounded(box.left, box.bottom, box.right, box.top).strip()
+    return found
+
+
 def test_source_file(client, fakes):
     login(client, fakes)
     sources = ask_with_sources(client)
     r = client.get(sources["規程.pdf"][1] + "/file")
-    assert r.content == FILES["規程.pdf"][0] and r.headers["content-type"] == "application/pdf"
+    assert highlights(r.content) == {2: "Chapter 2 Travel expenses"} and r.headers["content-type"] == "application/pdf"
     assert r.headers["content-disposition"].startswith("inline")
     assert r.headers["content-security-policy"] == "frame-ancestors 'self'"
     r = client.get(sources["規程.pdf"][1] + "/file?download=true")
+    assert r.content == FILES["規程.pdf"][0]
     assert r.headers["content-disposition"] == "attachment; filename*=UTF-8''%E8%A6%8F%E7%A8%8B.pdf"
     r = client.get(sources["案内.md"][1] + "/file")
     assert r.headers["content-disposition"].startswith("attachment") and r.headers["content-type"] == "application/octet-stream"
@@ -531,7 +636,7 @@ def test_source_in_older_message(client, fakes, monkeypatch):
 def test_source_without_file(client, fakes, caplog):
     login(client, fakes)
     _, url = ask_with_sources(client)["規程.pdf"]
-    fakes.state.no_file.add("77777777-7777-7777-7777-000000000000")
+    fakes.state.no_file.add(f"77777777-7777-7777-7777-{url[-12:]}")
     assert client.get(url).status_code == 404
     fakes.state.no_file.clear()
     fakes.state.files_url = f"{FAKE}/missing"
@@ -548,13 +653,71 @@ def test_without_dataset_key_only_excerpt(fakes):
 
 
 def test_long_table_and_unknown_page():
-    rows = "\n".join(str(i) for i in range(documents.MAX_ROWS + 1)).encode()
+    rows = "\n".join(str(i) for i in range(sheets.MAX_ROWS + 1)).encode()
     (sheet,) = documents.preview("a.csv", rows, "", 1)["sheets"]
-    assert len(sheet["rows"]) == documents.MAX_ROWS and sheet["truncated"]
+    assert len(sheet["rows"]) == sheets.MAX_ROWS and sheet["truncated"]
     data = FILES["規程.pdf"][0]
     assert documents.preview("a.pdf", data, "どこにも無い文章", 1) == {"kind": "pdf", "page": None}
-    assert documents.find_page(data, "XXXXXX Travel expenses YYYYYY") == 2  # 一部だけ一致
+    marked, page = documents.mark_pdf(data, "XXXXXX Travel expenses YYYYYY")  # 一部だけ一致
+    assert page == 2 and highlights(marked) == {2: "Travel expenses"}
+    marked, page = documents.mark_pdf(data, "Travel expenses\nChapter 3")  # ページをまたぐ
+    assert page == 2 and highlights(marked) == {2: "Travel expenses", 3: "Chapter 3"}
+    marked, page = documents.mark_pdf(data, "Chapter")  # 同じ文が複数ある
+    assert page == 1 and highlights(marked) == {1: "Chapter", 2: "Chapter", 3: "Chapter"}
+    assert documents.mark_pdf(data, "・、\n") == (data, None)
     assert documents.preview("a.pdf", b"%PDF-broken", "x", 1) == {"kind": "pdf", "page": None}
+
+
+def workbook(fill):
+    book = Workbook()
+    fill(book.active)
+    out = io.BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def test_sheet_looks_like_excel():
+    def fill(s):
+        s.append(["様式", None, None])
+        s.append(["希望会場", None, "金沢"])
+        s.append(["希望会場\n（第2希望）", None, "小松"])
+        s.append([datetime(2026, 6, 3), None, 1500])
+        s.append(["希望会場", None, "小松"])  # 3 行目とよく似た、隠した行
+        s.merge_cells("A1:B1")
+        s["A1"].font = Font(bold=True, color="FF0000")
+        s["A1"].fill = PatternFill("solid", fgColor="FFFF00")
+        s["B1"].border = Border(right=Side(style="medium"))
+        s["A4"].number_format = '[$-411]ggge"年"m"月"d"日"'
+        s["C4"].number_format = "#,##0"
+        s.column_dimensions["A"].width = 2
+        s["A900"].font = Font(bold=True)  # 書式だけの空の行は出さない
+        s.column_dimensions["B"].hidden = True
+        s.column_dimensions["C"].width = 20
+        s.row_dimensions[5].hidden = True
+
+    (sheet,) = sheets.read_xlsx(workbook(fill), '"希望会場":"希望会場\n（第2希望）";"金沢":"小松"')
+    assert marked(sheet) == [3]  # よく似た行ではなく、一致する行だけ
+    assert [c["n"] for c in sheet["cols"]] == ["A", "C"] and sheet["cols"][1]["w"] == 145
+    assert [row["n"] for row in sheet["rows"]] == [1, 2, 3, 4]
+    assert sheet["cols"][0]["w"] >= 80  # 狭い列でも、日付が切れない
+    title = sheet["rows"][0]["cells"][0]
+    assert (title["rs"], title["cs"]) == (1, 1)
+    assert title["s"].items() >= {"fontWeight": "bold", "color": "#ff0000", "backgroundColor": "#ffff00", "borderRight": "2px solid #000000"}.items()
+    assert texts(sheet)[3] == ["令和8年6月3日", "1,500"] and sheet["rows"][3]["cells"][1]["s"]["textAlign"] == "right"
+
+
+@pytest.mark.parametrize("value,pattern,shown", [
+    (datetime(2026, 6, 3, 14, 5), "mm-dd-yy", "2026/6/3"),
+    (datetime(2026, 6, 3, 14, 5), "m/d(aaa) h:mm", "6/3(水) 14:05"),
+    (-1500, '"¥"#,##0;"▲"#,##0', "▲1,500"),
+    (0.256, "0.0%", "25.6%"),
+    (7, "000", "007"),
+    (0, '#,##0;-#,##0;"-"', "-"),
+    (5, '"第"0"回"', "第5回"),
+    (1.5, "?/?", "1.5"),
+])
+def test_number_formats(value, pattern, shown):
+    assert sheets.display(value, pattern) == shown
 
 
 # ---------- 添付 ----------
@@ -634,7 +797,7 @@ def edit(path, old, new):
 def test_branding_is_applied(fakes, apps):
     path = apps / "sample" / "branding.toml"
     edit(path, 'title = "AIチャット"', 'title = "契約 <相談>"')
-    edit(path, "#1f5fa8", "#aa3300")
+    edit(path, "#2458e6", "#aa3300")
     edit(path, "icon.svg", "logo.png")
     (apps / "sample" / "logo.png").write_bytes(b"png-data")
     client = make_client(fakes)
@@ -646,11 +809,12 @@ def test_branding_is_applied(fakes, apps):
 
 
 @pytest.mark.parametrize("old,new", [
-    ('primary = "#1f5fa8"', 'primary = "red; } body { display: none"'),
+    ('primary = "#2458e6"', 'primary = "red; } body { display: none"'),
     ('title = "AIチャット"', ""),
     ('icon = "icon.svg"', 'icon = "none.png"'),
     ('icon = "icon.svg"', 'icon = ".env"'),
     ("[colors]", "colors = 1\n[other]"),
+    ("reference_pattern = ''", "reference_pattern = '第(条'"),
     ("running_per_user = 2", "running_per_user = 0"),
     ("history_days = 0", "history_days = -1"),
     ("query_chars = 10000", 'query_chars = "10000"'),
@@ -695,7 +859,7 @@ def test_each_app_uses_its_own_key(fakes, apps):
 
 
 def test_wrong_app_does_not_stop_others(fakes, apps, caplog):
-    edit(add_app(apps, "broken") / "branding.toml", "#1f5fa8", "red")
+    edit(add_app(apps, "broken") / "branding.toml", "#2458e6", "red")
     for name in ("Bad_ID", "auth"):
         add_app(apps, name)
     client = make_client(fakes)
@@ -704,8 +868,8 @@ def test_wrong_app_does_not_stop_others(fakes, apps, caplog):
     assert "broken" in caplog.text and "colors.primary" in caplog.text
     # 使用中の業務の設定を誤っても、直すまで前の設定で動く
     path = apps / "sample" / "branding.toml"
-    edit(path, "#1f5fa8", "red")
-    assert "#1f5fa8" in client.get("/sample/theme.css").text
+    edit(path, "#2458e6", "red")
+    assert "#2458e6" in client.get("/sample/theme.css").text
     edit(path, '"red"', '"#00aa00"')
     assert "#00aa00" in client.get("/sample/theme.css").text
 
@@ -746,3 +910,82 @@ def test_login_returns_only_to_app(client, fakes, next_):
 def test_cookie_name_differs_by_port(client, fakes):
     login(client, fakes)
     assert [c.name for c in client.cookies.jar] == ["dify_chat_8443"]
+
+
+# ---------- Office 形式で保存 ----------
+
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+TABLE = {"cols": [100, 200], "rows": [
+    {"h": 40, "cells": [{"runs": [{"t": "見出し"}], "head": True, "cs": 2}]},
+    {"h": 40, "cells": [{"runs": [{"t": "左"}]}, {"runs": [{"t": "右\n2行目"}], "col": 1}]},
+]}
+
+
+def export(client, kind, body):
+    return client.post(f"/sample/api/export/{kind}", json=body)
+
+
+def test_export_pptx(client, fakes):
+    login(client, fakes)
+    place = {"x": 96, "y": 48, "w": 192, "h": 96}
+    shapes = [
+        {**place, "fill": {"angle": 90, "stops": [[0, "112233"], [100, "44556680"]]}, "radius": 10},
+        {**place, "runs": [{"t": "直せる文字", "size": 40, "bold": True, "color": "ff0000"}]},
+        {**place, "image": PNG, "alt": "図の説明"},
+        {**place, "table": TABLE},
+    ]
+    r = export(client, "pptx", {"width": 1280, "height": 720, "slides": [{"shapes": shapes}, {"shapes": []}]})
+    assert r.status_code == 200
+    deck = Presentation(io.BytesIO(r.content))
+    assert (deck.slide_width.inches, deck.slide_height.inches, len(deck.slides)) == (pytest.approx(13.333, abs=0.01), 7.5, 2)
+    box, text, picture, table = deck.slides[0].shapes
+    assert (box.left.inches, box.top.inches, box.width.inches) == (1, 0.5, 2)
+    run = text.text_frame.paragraphs[0].runs[0]
+    assert (run.text, run.font.size.pt, run.font.bold, str(run.font.color.rgb)) == ("直せる文字", 30, True, "FF0000")
+    assert picture.image.content_type == "image/png"
+    assert table.table.cell(0, 0).is_merge_origin and table.table.cell(1, 1).text == "右\v2行目"
+
+
+def test_export_docx(client, fakes):
+    login(client, fakes)
+    blocks = [
+        {"kind": "heading", "level": 2, "runs": [{"t": "題"}]},
+        {"kind": "text", "runs": [{"t": "本文\u0001"}, {"t": "太字", "bold": True}]},
+        {"kind": "list", "number": 1, "runs": [{"t": "一つ目"}]},
+        {"kind": "table", "table": TABLE},
+        {"kind": "image", "image": PNG, "w": 100},
+    ]
+    r = export(client, "docx", {"blocks": blocks})
+    assert r.status_code == 200
+    document = Document(io.BytesIO(r.content))
+    found = [(p.style.name, p.text) for p in document.paragraphs if p.text]
+    assert found == [("Heading 2", "題"), ("Normal", "本文太字"), ("List Number", "一つ目")]  # 制御文字は除く
+    assert document.tables[0].cell(1, 1).text == "右\n2行目" and len(document.inline_shapes) == 1
+
+
+def test_export_xlsx(client, fakes):
+    login(client, fakes)
+    r = export(client, "xlsx", {"sheets": [{"rows": [["番号", "金額"], ["007", "3,000"], ["=1+1", "-5.5"]]}]})
+    assert r.status_code == 200
+    rows = [[(c.value, c.data_type) for c in row] for row in load_workbook(io.BytesIO(r.content)).active]
+    assert rows[1:] == [[("007", "s"), (3000, "n")], [("=1+1", "s"), (-5.5, "n")]]  # 式として動かさず、番号の 0 も消さない
+
+
+@pytest.mark.parametrize("kind,body,status", [
+    ("pptx", {"width": 1280, "height": 720, "slides": [{"shapes": [{"x": 0, "y": 0, "w": 9, "h": 9, "image": "PHN2Zz4="}]}]}, 422),
+    ("pptx", {"width": 1280, "height": 720, "slides": [{"shapes": [{"x": 0, "y": 0, "w": 9, "h": 9, "image": PNG[:24]}]}]}, 422),
+    ("pptx", {"width": 1280, "height": 720, "slides": []}, 422),
+    ("docx", {"blocks": [{"kind": "text", "runs": [{"t": "x", "color": "red"}]}]}, 422),
+    ("docx", {"blocks": [{"kind": "image", "image": PNG[:24]}]}, 422),
+    ("exe", {}, 422),
+])
+def test_export_rejects_wrong_content(client, fakes, kind, body, status):
+    login(client, fakes)
+    assert export(client, kind, body).status_code == status
+
+
+def test_export_needs_login_and_has_size_limit(client, fakes, monkeypatch):
+    assert export(client, "xlsx", {"sheets": [{"rows": [["a"]]}]}).status_code == 401
+    login(client, fakes)
+    monkeypatch.setattr("app.main.EXPORT_BYTES", 10)
+    assert export(client, "xlsx", {"sheets": [{"rows": [["a"]]}]}).status_code == 413

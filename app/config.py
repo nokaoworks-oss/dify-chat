@@ -19,8 +19,8 @@ ENV_NAMES = [
 DIFY_ENV_NAMES = ["DIFY_BASE_URL", "DIFY_APP_API_KEY", "DIFY_DATASET_API_KEY"]  # 最後のものが空なら、引用元は抜粋だけを表示する
 APP_ID = r"[a-z0-9][a-z0-9-]*"  # 業務名。URL に使う
 RESERVED_IDS = ["auth", "static", "healthz"]  # 共通の URL と重なる名前
-TEXT_KEYS = ["title", "welcome", "placeholder", "notice"]
-COLOR_KEYS = ["primary", "on_primary", "background", "sidebar", "text", "user_message"]
+TEXT_KEYS = ["title", "welcome", "placeholder", "notice", "reference_pattern"]
+COLOR_KEYS = ["primary", "on_primary", "accent", "background", "sidebar", "sidebar_text", "text", "user_message"]
 LIMIT_KEYS = {"query_chars": 1, "running_per_user": 1, "preview_mb": 1, "history_days": 0}  # 名前 -> 最小値
 ICON_TYPES = {".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
@@ -81,6 +81,10 @@ def load_branding(folder: Path) -> Branding:
         if not isinstance(v, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", v)
     ]
     errors += [f"limits.{k} を {LIMIT_KEYS[k]} 以上の整数で指定してください" for k, v in limits.items() if type(v) is not int or v < LIMIT_KEYS[k]]
+    try:
+        re.compile(str(texts["reference_pattern"]))
+    except re.error as e:
+        errors.append(f"reference_pattern の書き方が正しくありません（{e}）")
     icon = folder / Path(str(data.get("icon", ""))).name
     if icon.suffix.lower() not in ICON_TYPES or not icon.is_file():
         errors.append(f"icon の画像がありません（使える形式: {' '.join(ICON_TYPES)}）")

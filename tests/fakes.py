@@ -23,6 +23,19 @@ TASK_ID = "22222222-2222-2222-2222-222222222222"
 KEY = RSAKey.generate_key(2048, {"kid": "k1"})
 ANSWER = "**{q}** への回答です。\n\n1. 1つ目\n2. 2つ目\n\n| 項目 | 内容 |\n|---|---|\n| 回数 | {n}回目 |\n"
 
+ARTIFACTS = """
+```html
+<!DOCTYPE html><html><head><style>h1 { color: #0b7a55 } td, th { border: 1px solid #999; padding: 4px 12px }</style></head>
+<body><h1>貸出のお知らせ</h1><p>備品の貸出は<b>7日以内</b>です。</p><script>document.body.textContent = "動いてしまいました"</script></body></html>
+```
+
+```csv
+品名,数量,備考
+スクリーン,2,"幅が2m,重い"
+マイク,4,=1+1
+```
+"""
+
 
 def resources() -> list[dict]:
     items = [
@@ -112,7 +125,7 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
         if cid and app.state.conversations.get(cid, {}).get("user") != body["user"]:
             return JSONResponse({"code": "not_found"}, 404)
         if not cid:
-            cid = f"33333333-3333-3333-3333-{len(app.state.conversations):012d}"
+            cid = f"33333333-3333-3333-3333-{max((int(c[-12:]) for c in app.state.conversations), default=-1) + 1:012d}"
             app.state.conversations[cid] = {"user": body["user"], "count": 0, "name": body["query"], "messages": [], "updated_at": 0}
         conv = app.state.conversations[cid]
         conv["updated_at"] = time.time()
@@ -127,6 +140,9 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
                 {"filename": app.state.uploads[f["upload_file_id"]]["name"], "belongs_to": "user"} for f in body["files"]
             ],
             "created_at": 1700000000 + len(app.state.requests),
+            "message_tokens": 0,
+            "answer_tokens": 0,
+            "provider_response_latency": 0,
         }
         conv["messages"].append(record)
         app.state.conversations[cid] = app.state.conversations.pop(cid)  # 最近使った順にするため末尾へ移す
@@ -134,7 +150,7 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
 
         async def events():
             def sse(kind, **extra):
-                return "data: " + json.dumps({"event": kind, "task_id": TASK_ID, "conversation_id": cid, **extra}) + "\n\n"
+                return "data: " + json.dumps({"event": kind, "task_id": TASK_ID, "conversation_id": cid, "created_at": record["created_at"], **extra}) + "\n\n"
 
             yield "event: ping\n\n"
             yield sse("workflow_started", workflow_run_id="run", data={})
@@ -147,6 +163,8 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
                 yield sse("workflow_finished", data={"status": "failed", "error": "内部の詳しいエラー"})
                 return
             text = ANSWER.format(q=body["query"], n=conv["count"])
+            if "作って" in body["query"]:
+                text += ARTIFACTS
             if "長い" in body["query"]:
                 text += "長い回答の続き。" * 200
             if "置換" in body["query"]:
@@ -162,7 +180,9 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
             yield sse("workflow_finished", data={"status": "succeeded"})
             if "引用" in body["query"]:
                 record["retriever_resources"] = resources()
-            yield sse("message_end", message_id=record["id"], metadata={"retriever_resources": record["retriever_resources"]})
+            record.update(message_tokens=1234, answer_tokens=56, provider_response_latency=61.5)
+            usage = {"prompt_tokens": 1234, "completion_tokens": 56, "total_tokens": 1290}
+            yield sse("message_end", message_id=record["id"], metadata={"retriever_resources": record["retriever_resources"], "usage": usage})
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -216,6 +236,14 @@ def create_fakes(base: str, delay: float = 0) -> FastAPI:
         if first_id:
             records = records[: [m["id"] for m in records].index(first_id)]
         return {"limit": limit, "has_more": len(records) > limit, "data": records[-limit:]}
+
+    @app.post("/v1/conversations/{cid}/name")
+    async def rename(cid: str, request: Request):
+        body = await request.json()
+        if not own(cid, body["user"]):
+            return JSONResponse({"code": "conversation_not_found"}, 404)
+        app.state.conversations[cid]["name"] = body["name"]
+        return {"id": cid, "name": body["name"]}
 
     @app.delete("/v1/conversations/{cid}")
     async def delete(cid: str, request: Request):

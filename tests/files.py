@@ -2,6 +2,7 @@
 
 import io
 import zipfile
+from pathlib import Path
 
 from openpyxl import Workbook
 
@@ -56,7 +57,18 @@ def xlsx() -> bytes:
     return out.getvalue()
 
 
+# 見た目を確かめるためのダミー（架空の内容）。中身は tests/samples にある
+SAMPLES = {
+    "ダミー_備品一覧.csv": "管理番号: B-002;品名: ﾌﾟﾛｼﾞｪｸﾀｰ;数量: 3;保管場所: 2階倉庫;備考: ケーブル付き",
+    "ダミー_案内ページ.html": "平日の9時から17時まで受け付けます。",
+    "ダミー_貸出予定.xlsx": "貸出日: 2026-04-08 00:00:00;品名: プロジェクター;数量: 1;借りる課: 広報課;費用: 0",
+    "ダミー_貸出要領.pdf": "貸出の期間は、原則として7日以内とする。",
+    "ダミー_説明会.pptx": "延長は1回だけできます",
+    "ダミー_利用手引.docx": "備品を壊したときは、すぐに管理担当へ連絡してください。",
+}
+
 FILES = {
+    **{name: ((Path(__file__).parent / "samples" / name).read_bytes(), excerpt) for name, excerpt in SAMPLES.items()},
     "規程.pdf": (pdf(["Chapter 1 General", "Chapter 2 Travel expenses", "Chapter 3 Others"]), "Chapter 2\nTravel expenses"),
     "手引.docx": (docx(["旅費の手引", "領収書を添付する。"]), "領収書を添付する。"),
     "旅費.xlsx": (xlsx(), "区分: 宿泊;上限: 9800"),

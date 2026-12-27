@@ -54,7 +54,8 @@ class Dify:
     async def chat(self, user: str, query: str, conversation_id: str, files: list[dict]) -> AsyncIterator[dict]:
         """質問を送り、画面に必要なイベントだけを返す。
 
-        start（task_id, conversation_id）/ delta（text）/ replace（text）/ end（message_id, citations）/ error（message）
+        start（task_id, conversation_id, asked_at）/ delta（text）/ replace（text）/ error（message）/
+        end（message_id, citations, answered_at, question_tokens, answer_tokens）
         """
         payload = {
             "inputs": {},
@@ -86,14 +87,22 @@ class Dify:
                     data = event.get("data") or {}
                     if not started and event.get("task_id") and event.get("conversation_id"):
                         started = True
-                        yield {"type": "start", "task_id": event["task_id"], "conversation_id": event["conversation_id"]}
+                        yield {"type": "start", "task_id": event["task_id"], "conversation_id": event["conversation_id"], "asked_at": event.get("created_at") or int(time.time())}
                     if kind in ("message", "agent_message"):
                         yield {"type": "delta", "text": event.get("answer", "")}
                     elif kind == "message_replace":
                         yield {"type": "replace", "text": event.get("answer", "")}
                     elif kind == "message_end":
-                        resources = (event.get("metadata") or {}).get("retriever_resources")
-                        yield {"type": "end", "message_id": event.get("message_id"), "citations": self._citations(resources)}
+                        metadata = event.get("metadata") or {}
+                        usage = metadata.get("usage") or {}
+                        yield {
+                            "type": "end",
+                            "message_id": event.get("message_id"),
+                            "citations": self._citations(metadata.get("retriever_resources")),
+                            "answered_at": int(time.time()),
+                            "question_tokens": usage.get("prompt_tokens") or 0,
+                            "answer_tokens": usage.get("completion_tokens") or 0,
+                        }
                         return
                     elif kind == "error" or (kind == "workflow_finished" and data.get("status") == "failed"):
                         # 失敗を出さないと、途中までの文が正しい回答に見える。詳しい内容は Dify のログで確認する
@@ -104,7 +113,7 @@ class Dify:
                         yield {"type": "error", "message": FAILED_WITH_FILES if files else FAILED}
                         return
                     elif kind == "workflow_finished" and data.get("status") == "stopped":
-                        yield {"type": "end"}
+                        yield {"type": "end", "answered_at": int(time.time())}
                         return
                     elif kind == "workflow_paused":
                         log.error("chat: 途中で人の入力を待つフローには対応していません")
@@ -146,10 +155,17 @@ class Dify:
                     "failed": m["status"] == "error",
                     "citations": self._citations(m.get("retriever_resources")),
                     "files": [f["filename"] for f in m.get("message_files") or [] if f.get("belongs_to") == "user"],
+                    "asked_at": m["created_at"],
+                    "answered_at": int(m["created_at"] + (m.get("provider_response_latency") or 0)),
+                    "question_tokens": m.get("message_tokens") or 0,
+                    "answer_tokens": m.get("answer_tokens") or 0,
                 }
                 for m in sorted(page["data"], key=lambda m: m["created_at"])
             ],
         }
+
+    async def rename_conversation(self, user: str, conversation_id: str, name: str) -> None:
+        await self._call("POST", f"/conversations/{conversation_id}/name", json={"user": user, "name": name})
 
     async def delete_conversation(self, user: str, conversation_id: str) -> None:
         await self._call("DELETE", f"/conversations/{conversation_id}", json={"user": user})

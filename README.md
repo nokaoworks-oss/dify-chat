@@ -37,8 +37,9 @@ Dify の指定したチャットフローに質問を送り、回答を表示す
    | `welcome` | 会話を始める前に出す文 |
    | `placeholder` | 入力欄に薄く出す文 |
    | `notice` | 入力欄の下の注意書き |
-   | `[colors]` | ボタン、背景、左側、文字、質問の吹き出しの色 |
-   | `[limits]` | 質問の文字数、1 人が同時に回答を作成できる数、右パネルで変換する docx / xlsx の大きさ、会話の保存日数 |
+   | `reference_pattern` | 回答の中で押せるようにする条番号などの形（正規表現）。例: `'第\d+条(の\d+)?'`。使わないなら `''` |
+   | `[colors]` | ボタン、差し色、左側、文字、質問の吹き出しなどの色。左側は濃い色、差し色は明るい色にする |
+   | `[limits]` | 質問の文字数、1 人が同時に回答を作成できる数、右パネルで表示する docx / xlsx / pptx の大きさ、会話の保存日数 |
 
 3. `apps/keiyaku/.env.example` を `.env` にコピーし、チャットフローの API キーを `DIFY_APP_API_KEY` に入れる
 
@@ -121,3 +122,5 @@ venv/bin/python -m tests.dev_server   # 偽の Entra ID と Dify で http://loca
 ```
 
 `apps/<業務名>/.env` に `DIFY_BASE_URL` と `DIFY_APP_API_KEY` を入れておくと、dev_server のその業務は実物の Dify につながります。ログインは偽物なので、自分の PC での確認にだけ使います。
+
+「プレビューの確認」は偽の Dify につながり、「引用して」と送ると `tests/samples/` のダミー（CSV、HTML、Excel、PDF、PowerPoint、Word）を右パネルで開けます。会話一覧には、`tests/samples/answers/` の見本（スライド、表、図など）が最初から入っています。

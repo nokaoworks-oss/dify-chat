@@ -10,14 +10,14 @@ from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import auth, documents
+from . import auth, documents, export
 from .catalog import Catalog, Chat
 from .config import Settings, load_settings
 from .dify import DifyError
@@ -32,6 +32,8 @@ SECURITY_HEADERS = {
 }
 log = logging.getLogger("dify_chat")
 
+EXPORT_BYTES = 30 * 1024 * 1024  # Office 形式で保存するときに受け取る大きさの上限（画像を含む）
+
 
 class AttachedFile(BaseModel):
     id: UUID
@@ -42,6 +44,10 @@ class Question(BaseModel):
     query: str = Field(min_length=1, pattern=r"\S")
     conversation_id: UUID | None = None
     files: list[AttachedFile] = []
+
+
+class ConversationName(BaseModel):
+    name: str = Field(min_length=1, max_length=100, pattern=r"\S")
 
 
 async def read_body(request: Request, max_bytes: int, message: str) -> bytes:
@@ -223,6 +229,11 @@ def create_app(settings: Settings, catalog: Catalog, authority: str = ENTRA_AUTH
     async def messages(conversation_id: UUID, first_id: UUID | None = None, user: dict = Depends(auth.require_user), chat: Chat = Depends(use_chat)):
         return await chat.dify.messages(user["oid"], str(conversation_id), str(first_id or ""))
 
+    @router.put("/api/conversations/{conversation_id}/name", status_code=204)
+    async def rename_conversation(conversation_id: UUID, body: ConversationName, user: dict = Depends(auth.require_user), chat: Chat = Depends(use_chat)):
+        await chat.dify.rename_conversation(user["oid"], str(conversation_id), body.name.strip())
+        log.info("rename: oid=%s conversation_id=%s", user["oid"], conversation_id)
+
     @router.delete("/api/conversations/{conversation_id}", status_code=204)
     async def delete_conversation(conversation_id: UUID, user: dict = Depends(auth.require_user), chat: Chat = Depends(use_chat)):
         await chat.dify.delete_conversation(user["oid"], str(conversation_id))
@@ -236,18 +247,43 @@ def create_app(settings: Settings, catalog: Catalog, authority: str = ENTRA_AUTH
         log.info("source: oid=%s message_id=%s", user["oid"], message_id)
         return await run_in_threadpool(documents.preview, name, data, excerpt, chat.branding.limits["preview_mb"])
 
+    @router.get(source_path + "/find")
+    async def find_in_source(
+        conversation_id: UUID, message_id: UUID, segment_id: UUID, text: str = Query(max_length=200),
+        user: dict = Depends(auth.require_user), chat: Chat = Depends(use_chat),
+    ):
+        """PDF の中を検索する。他の形式は、画面側だけで検索する。"""
+        _, data, _ = await chat.dify.source(user["oid"], str(conversation_id), str(message_id), str(segment_id))
+        return {"pages": await run_in_threadpool(documents.find_in_pdf, data, text) if documents.is_pdf(data) else []}
+
     @router.get(source_path + "/file")
     async def source_file(
         conversation_id: UUID, message_id: UUID, segment_id: UUID, download: bool = False,
+        find: str = Query("", max_length=200), hit: int = Query(0, ge=0),
         user: dict = Depends(auth.require_user), chat: Chat = Depends(use_chat),
     ):
-        name, data, _ = await chat.dify.source(user["oid"], str(conversation_id), str(message_id), str(segment_id))
+        name, data, excerpt = await chat.dify.source(user["oid"], str(conversation_id), str(message_id), str(segment_id))
         # ブラウザで直接開くのは PDF だけにする。HTML などを開くと、この画面と同じ権限で動いてしまう
         inline = documents.is_pdf(data) and not download
         headers = {"Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name, safe='')}"}
         if inline:
             headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+            data, _ = await run_in_threadpool(documents.mark_pdf, data, excerpt)
+            if find:
+                data = await run_in_threadpool(documents.mark_found, data, find, hit)
         return Response(data, media_type="application/pdf" if documents.is_pdf(data) else "application/octet-stream", headers=headers)
+
+    @router.post("/api/export/{kind}")
+    async def export_file(kind: Literal["pptx", "docx", "xlsx"], request: Request, user: dict = Depends(auth.require_user), chat: Chat = Depends(use_chat)):
+        """開いている回答を Office のファイルにして返す。サーバーには残さない。"""
+        body = await read_body(request, EXPORT_BYTES, "内容が大きすぎるため、保存できません")
+        try:
+            data = await run_in_threadpool(export.export, kind, body)
+        except ValueError as e:
+            log.warning("export: 変換できません kind=%s error=%s", kind, type(e).__name__)
+            raise HTTPException(422, "この内容は変換できません")
+        log.info("export: oid=%s kind=%s bytes=%s", user["oid"], kind, len(data))
+        return Response(data, media_type="application/octet-stream")
 
     app.include_router(router)
     return app

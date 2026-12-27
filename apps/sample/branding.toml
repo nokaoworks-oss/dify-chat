@@ -5,14 +5,17 @@ icon = "icon.svg"                             # このフォルダーに置い�
 welcome = "質問を入力してください"            # 会話を始める前に中央に出す文
 placeholder = "質問を入力"                    # 入力欄に薄く出す文
 notice = "AIの回答は誤ることがあります。重要な内容は必ず確認してください。"  # 入力欄の下の注意書き（不要なら ""）
+reference_pattern = ''                        # 回答の中でこの形の文字を押すと、同じ文字で始まる引用元を開く（正規表現。使わないなら ''）
 
 [colors]                                      # すべて #RRGGBB
-primary = "#1f5fa8"                           # 送信ボタン、枠の強調
+primary = "#2458e6"                           # 送信ボタン、リンク、選んでいるもの。背景や枠線の薄い色もこの色から作る
 on_primary = "#ffffff"                        # 送信ボタンの文字
-background = "#ffffff"                        # 画面の背景
-sidebar = "#f1f4f8"                           # 左側の背景
+accent = "#4fd8e8"                            # 差し色。「新しい会話」など。明るい色にする（文字は sidebar の色になる）
+background = "#ffffff"                        # 会話と元ファイルの面
+sidebar = "#1c2a63"                           # 左側の背景。濃い色にする
+sidebar_text = "#ffffff"                      # 左側の文字
 text = "#1d2530"                              # 文字
-user_message = "#e3edf8"                      # 質問の吹き出し
+user_message = "#dbe6ff"                      # 質問の吹き出し
 
 [limits]                                      # Dify で業務ごとに制御できない制限（整数）
 query_chars = 10000                           # 質問の文字数の上限

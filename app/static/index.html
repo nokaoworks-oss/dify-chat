@@ -9,25 +9,28 @@
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/vendor/marked.umd.js" defer></script>
   <script src="/static/vendor/purify.min.js" defer></script>
+  <script src="/static/vendor/jszip.min.js" defer></script>
+  <script src="/static/vendor/docx-preview.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
   <aside>
-    <div class="brand"><img src="icon" alt=""><span>{{title}}</span></div>
+    <div class="brand"><img src="icon" alt=""><span>{{title}}</span><button id="toggle-sidebar" class="icon" type="button" aria-expanded="true" aria-label="サイドバーを畳む" title="サイドバーを畳む"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM9 5v14M15 9l-2.5 3 2.5 3"/></svg></button></div>
     <div class="apps">
-      <button id="switch-app" type="button" aria-expanded="false" aria-controls="apps" hidden>チャットを切り替え</button>
+      <button id="switch-app" type="button" aria-expanded="false" aria-controls="apps" hidden>チャットを切り替え<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg></button>
       <ul id="apps" aria-label="チャットの一覧" hidden></ul>
     </div>
-    <button id="new-chat" type="button">＋ 新しい会話</button>
+    <button id="new-chat" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新しい会話</button>
     <button id="toggle-history" type="button" aria-expanded="false" aria-controls="history">会話一覧</button>
     <nav id="history" aria-label="会話一覧">
+      <input id="history-find" type="search" maxlength="100" placeholder="会話を検索" aria-label="会話を名前で検索" autocomplete="off">
       <ul id="conversations"></ul>
       <button id="more-conversations" class="link" type="button" hidden>もっと見る</button>
       <p id="history-message"></p>
     </nav>
     <div class="account">
       <span id="user-name"></span>
-      <button id="logout" type="button">ログアウト</button>
+      <button id="logout" class="icon" type="button" title="ログアウト" aria-label="ログアウト"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4H6v16h8M10 12h10M17 8l4 4-4 4"/></svg></button>
     </div>
   </aside>
   <main>
@@ -40,26 +43,38 @@
       <ul id="files" aria-label="添付するファイル"></ul>
       <p id="file-error" class="error" role="alert" hidden></p>
       <div class="composer">
-        <button id="attach" type="button" hidden>添付</button>
+        <button id="attach" class="icon" type="button" title="ファイルを添付" aria-label="ファイルを添付" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11l-8.5 8.5a5 5 0 0 1-7-7L13 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L14 7"/></svg></button>
         <input id="file-input" type="file" multiple hidden>
         <textarea id="query" rows="1" aria-label="質問"></textarea>
-        <button id="send" type="submit">送信</button>
+        <button id="send" type="submit" title="送信" aria-label="送信"><svg class="go" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg><svg class="halt" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10H7z"/></svg></button>
       </div>
       <p id="notice"></p>
     </form>
     <p id="status" class="visually-hidden" role="status"></p>
   </main>
   <section id="panel" aria-labelledby="panel-title" hidden>
+    <div id="resizer" role="separator" aria-orientation="vertical" aria-label="元ファイルの横幅" aria-valuemin="20" aria-valuemax="80" tabindex="0" title="ドラッグで横幅を変える"></div>
     <header>
       <h2 id="panel-title"></h2>
-      <a id="panel-download" hidden>ダウンロード</a>
-      <button id="panel-close" type="button" aria-label="閉じる">×</button>
+      <div id="find" role="search" hidden>
+        <input id="find-text" type="search" maxlength="200" placeholder="ファイル内を検索" aria-label="このファイルの中を検索" autocomplete="off">
+        <span id="find-count" role="status"></span>
+        <button id="find-previous" class="icon" type="button" title="前の一致" aria-label="前の一致"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
+        <button id="find-next" class="icon" type="button" title="次の一致" aria-label="次の一致"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+      </div>
+      <a id="panel-download" class="icon" title="ダウンロード" aria-label="ダウンロード" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg></a>
+      <button id="panel-save" class="icon" type="button" popovertarget="save-menu" title="形式を選んで保存" aria-label="形式を選んで保存" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg></button>
+      <div id="save-menu" popover></div>
+      <button id="panel-close" class="icon" type="button" title="閉じる" aria-label="閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </header>
-    <details open>
-      <summary>引用された箇所</summary>
-      <p id="panel-excerpt"></p>
-    </details>
+    <p id="panel-note" role="status" hidden>引用された箇所を特定できませんでした。</p>
     <div id="panel-body" tabindex="0" aria-label="元ファイル"></div>
+    <footer id="panel-bar" hidden>
+      <div id="sheet-tabs" role="tablist" aria-label="シート"></div>
+      <button id="zoom-out" type="button" aria-label="縮小">−</button>
+      <output id="zoom" aria-label="表示倍率"></output>
+      <button id="zoom-in" type="button" aria-label="拡大">＋</button>
+    </footer>
   </section>
 </body>
 </html>
